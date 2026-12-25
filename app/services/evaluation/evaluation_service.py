@@ -1,5 +1,8 @@
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from app.services.llm.fallback import _check_cancelled
 
 from app.models.evaluation_models import (
     ClaimEvaluation,
@@ -39,6 +42,9 @@ from app.services.security.audit_logger import (
     log_security_event,
 )
 from app.services.observability.langsmith_service import observed
+
+_judges = ThreadPoolExecutor(max_workers=6, thread_name_prefix="evaluation")
+
 
 def _extract_claims(answer: str) -> List[str]:
     """
@@ -193,29 +199,26 @@ def evaluate_rag_response(
     # LLM JUDGES
     # -----------------------------------
     if use_llm_judges:
-        source_relevance_judge = (
-            evaluate_source_relevance_with_llm(
-                question=question,
-                retrieved_chunks=retrieved_chunks,
-                api_key=api_key,
-            )
-        )
+        # All three independent reviews read the same immutable evidence.
+        # Preserve correlation and cancellation context across worker boundaries.
+        def review(judge, kwargs):
+            _check_cancelled()
+            return judge(question=question, retrieved_chunks=retrieved_chunks, api_key=api_key, **kwargs)
 
-        grounding_judge = evaluate_grounding_with_llm(
-            question=question,
-            answer=answer,
-            retrieved_chunks=retrieved_chunks,
-            api_key=api_key,
-        )
-
-        correctness_judge = (
-            evaluate_answer_correctness_with_llm(
-                question=question,
-                answer=answer,
-                retrieved_chunks=retrieved_chunks,
-                api_key=api_key,
+        jobs = [
+            _judges.submit(copy_context().run, review, judge, kwargs)
+            for judge, kwargs in (
+                (evaluate_source_relevance_with_llm, {}),
+                (evaluate_grounding_with_llm, {"answer": answer}),
+                (evaluate_answer_correctness_with_llm, {"answer": answer}),
             )
-        )
+        ]
+        try:
+            source_relevance_judge, grounding_judge, correctness_judge = (job.result() for job in jobs)
+            _check_cancelled()
+        finally:
+            for job in jobs:
+                job.cancel()
 
         # Use LLM judges as the final semantic signals.
         source_relevance = source_relevance_judge.score

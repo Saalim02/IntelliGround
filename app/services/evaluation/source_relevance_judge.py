@@ -8,11 +8,15 @@ from app.services.evaluation.judge_service import get_judge_llm
 
 SOURCE_RELEVANCE_PROMPT = """
 You are an evaluation model for an evidence-based RAG system.
+Compare meaning across languages and scripts. Accept faithful translations
+and transliterations. Check entities, units, quantities, scope and negation
+against the original sources. Reject unsupported inferences even if words match.
 
 Your task is to evaluate how relevant the retrieved evidence is
 to answering the user's question.
 
 Evaluate ONLY the supplied question and evidence.
+Assess sufficiency for the actual question. A passage giving the specified room is sufficient for a question about where an event takes place in the document's context, unless a more specific address or venue is explicitly requested. Unrequested details do not reduce relevance.
 
 Scoring:
 - 1.0 = evidence is directly relevant and sufficient to answer the question

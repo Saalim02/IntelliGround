@@ -667,7 +667,7 @@ def test_language_and_summary_endpoints_are_authenticated_and_contractual(monkey
             },
         )
         monkeypatch.setattr(
-            "app.api.routes.document_intelligence.resolve_authorized_api_key",
+            "app.api.routes.document_intelligence.resolve_configured_provider_api_key",
             lambda **_kwargs: "test-key",
         )
         monkeypatch.setattr(
@@ -710,7 +710,7 @@ def test_active_document_questions_endpoint_forwards_selected_language(monkeypat
             },
         )
         monkeypatch.setattr(
-            "app.api.routes.document_intelligence.resolve_authorized_api_key",
+            "app.api.routes.document_intelligence.resolve_configured_provider_api_key",
             lambda **_kwargs: "test-key",
         )
 
@@ -761,7 +761,7 @@ def test_all_document_intelligence_endpoints_accept_supported_languages(monkeypa
             },
         )
         monkeypatch.setattr(
-            "app.api.routes.document_intelligence.resolve_authorized_api_key",
+            "app.api.routes.document_intelligence.resolve_configured_provider_api_key",
             lambda **_kwargs: "test-key",
         )
         evidence = [{"page_number": 1, "chunk_id": 1, "text": "Original source evidence."}]
@@ -809,7 +809,7 @@ def test_document_intelligence_generation_failure_is_not_reported_as_request_422
     app.dependency_overrides[get_current_user] = lambda: user
     try:
         monkeypatch.setattr(
-            "app.api.routes.document_intelligence.resolve_authorized_api_key",
+            "app.api.routes.document_intelligence.resolve_configured_provider_api_key",
             lambda **_kwargs: "test-key",
         )
         monkeypatch.setattr(

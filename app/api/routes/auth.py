@@ -36,6 +36,7 @@ from app.services.security.developer_access import (
     developer_cookie_secure,
 )
 from app.services.security.auth_service import (
+    ACCESS_TOKEN_EXPIRE_MINUTES,
     authenticate_user,
     consume_password_reset_token,
     create_access_token,
@@ -66,7 +67,10 @@ router = APIRouter(
 )
 
 AUTH_COOKIE_NAME = "access_token"
-AUTH_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24
+# The browser must not retain an access cookie after the JWT it contains has
+# expired. IntelliGround has no refresh-token flow, so both lifetimes are
+# derived from the same access-token setting.
+AUTH_COOKIE_MAX_AGE_SECONDS = ACCESS_TOKEN_EXPIRE_MINUTES * 60
 SESSION_HINT_COOKIE_NAME = "intelliground_session"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").strip().lower() in {"1", "true", "yes"}
 

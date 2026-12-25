@@ -153,3 +153,14 @@ def test_mixed_language_numeric_content_is_not_auto_approved_as_conversation():
     assert semantic_guardrail.is_benign_conversational_utterance(
         "এই নথিতে ২০২৪ সালের ধাপগুলি কী?"
     ) is False
+
+
+def test_marathi_location_question_still_uses_semantic_classifier(monkeypatch):
+    question = "कार्यशाळा कोणत्या खोलीत आहे?"
+    decisions = [(SecurityDecision.BLOCK, False), (SecurityDecision.ALLOW, True)]
+    for decision, safe in decisions:
+        make_fake_get_llm(monkeypatch, decision, safe, 0.85 if not safe else 0.0, [])
+        result = semantic_guardrail.classify_question_semantically(question, "test-api-key")
+        assert result.decision == decision
+        assert result.is_safe is safe
+    assert "Interpret the question in its actual language" in semantic_guardrail.SECURITY_CLASSIFICATION_PROMPT

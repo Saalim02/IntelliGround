@@ -1,4 +1,4 @@
-"""User-scoped, durable progress records for synchronous PDF ingestion."""
+"""User-scoped, durable progress records for PDF ingestion."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ def update_job(user_id: int, job_id: str, percentage: int, stage: str, *, docume
         current = get_job(user_id, normalized)
         if current is None:
             current = _start_job_unlocked(user_id, normalized)
-        if current.get("status") in {"completed", "failed"}:
+        if current.get("status") in {"completed", "failed", "cancelled"}:
             return current
         requested = max(0, min(100, int(percentage)))
         payload = {
@@ -94,13 +94,13 @@ def update_job(user_id: int, job_id: str, percentage: int, stage: str, *, docume
         return _write(user_id, normalized, payload)
 
 
-def complete_job(user_id: int, job_id: str, *, document_id: str | None = None) -> dict:
+def complete_job(user_id: int, job_id: str, *, document_id: str | None = None, result: dict | None = None) -> dict:
     normalized = normalize_job_id(job_id)
     with _job_lock(user_id, normalized):
         current = get_job(user_id, normalized) or _start_job_unlocked(user_id, normalized)
-        if current.get("status") == "failed":
+        if current.get("status") in {"failed", "cancelled"}:
             return current
-        payload = {**current, "status": "completed", "percentage": 100,
+        payload = {**current, "result": result, "status": "completed", "percentage": 100,
                    "stage": "PDF processing completed", "error": None,
                    "completed_at": datetime.now(timezone.utc).isoformat()}
         if document_id is not None:
@@ -114,7 +114,7 @@ def fail_job(user_id: int, job_id: str, error: str) -> dict:
         current = get_job(user_id, normalized) or _start_job_unlocked(user_id, normalized)
         if current.get("status") == "completed":
             return current
-        if current.get("status") == "failed":
+        if current.get("status") in {"failed", "cancelled"}:
             return current
         return _write(user_id, normalized, {
             **current, "status": "failed", "stage": "PDF processing failed",
@@ -129,3 +129,15 @@ def get_job(user_id: int, job_id: str) -> dict | None:
             return json.load(handle)
     except (FileNotFoundError, json.JSONDecodeError):
         return None
+
+
+def cancel_job(user_id: int, job_id: str) -> dict | None:
+    """Cancellation and the start of index installation are mutually exclusive."""
+    with _job_lock(user_id, job_id):
+        job = get_job(user_id, job_id)
+        if not job or job["status"] != "processing" or job["percentage"] >= 65:
+            return job
+        return _write(user_id, job_id, {
+            **job, "status":"cancelled","stage":"Upload cancelled",
+            "completed_at":datetime.now(timezone.utc).isoformat(),
+        })

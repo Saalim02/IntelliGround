@@ -4,12 +4,13 @@ import os
 import tempfile
 from pathlib import Path
 
-from app.core.config import BASE_DIR
+from app.core.config import BASE_DIR, STORAGE_DIR
 from app.services.user_storage_service import get_user_registry_path
 
 
 LEGACY_REGISTRY_PATH = (
-    BASE_DIR / "vectorstore" / "document_registry.json"
+    (STORAGE_DIR if os.getenv("INTELLIGROUND_STORAGE_DIR") else BASE_DIR)
+    / "vectorstore" / "document_registry.json"
 )
 
 
@@ -125,6 +126,7 @@ def update_document_languages(
         input_language=input_language if input_language is not None else active.get("input_language"),
         evidence_language=evidence_language if evidence_language is not None else active.get("evidence_language"),
         response_language=response_language if response_language is not None else active.get("response_language"),
+        total_pages=active.get("total_pages"),
         source_path=active.get("source_path"),
         sha256=active.get("sha256"),
     )

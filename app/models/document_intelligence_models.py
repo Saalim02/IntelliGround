@@ -30,6 +30,16 @@ class EvidenceReference(BaseModel):
 
 
 class DocumentTopic(BaseModel):
+    question_id: Optional[str] = None
+    topic_id: Optional[str] = None
+    canonical_question: Optional[str] = None
+    question: Optional[str] = None
+    question_language: Optional[str] = None
+    document_version: Optional[str] = None
+    document_id: Optional[str] = None
+    supporting_chunk_ids: list[int] = Field(default_factory=list)
+    supporting_pages: list[int] = Field(default_factory=list)
+    answerability: Optional[str] = None
     title: str
     explanation: str
     evidence: list[EvidenceReference] = Field(default_factory=list)
@@ -41,6 +51,11 @@ class DocumentConclusion(BaseModel):
 
 
 class GeneratedDocumentQuestion(BaseModel):
+    question_id: Optional[str] = None
+    canonical_question: Optional[str] = None
+    question_language: Optional[str] = None
+    response_language: Optional[str] = None
+    document_version: Optional[str] = None
     question: str
     question_type: str
     difficulty: str
@@ -54,6 +69,7 @@ class GeneratedDocumentQuestion(BaseModel):
 
 
 class DocumentSummaryResponse(BaseModel):
+    coverage: Optional[dict] = None
     status: str
     conversation_id: Optional[str] = None
     active_document: Optional[str] = None

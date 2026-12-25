@@ -61,6 +61,27 @@ def test_websocket_auth_rejects_missing_cookie_when_bypass_disabled(monkeypatch)
     assert voice._websocket_user(FakeWebSocket()) is None
 
 
+def test_tts_partial_audio_is_never_replayed(monkeypatch):
+    events = []
+
+    async def interrupted(*args, **kwargs):
+        yield {"audio": b"\x00\x00", "sequence": 0, "sample_rate": 48000,
+               "channels": 1, "sample_width": 2, "encoding": "linear_pcm", "is_final": False}
+        raise voice.GnaniProviderError("interrupted")
+
+    async def send(event):
+        events.append(event)
+
+    monkeypatch.setattr(voice, "stream_speech", interrupted)
+    monkeypatch.setattr(voice, "synthesize_speech", lambda *args, **kwargs: pytest.fail("would replay audio"))
+    ok = asyncio.run(voice._send_stream_tts(
+        SimpleNamespace(send_json=send), "Grounded answer",
+        language="en", user_id=1, conversation_id="conversation",
+    ))
+    assert not ok
+    assert [event["type"] for event in events] == ["audio_chunk", "interrupted", "error"]
+
+
 @pytest.mark.parametrize("decode_error", [ValueError("expired"), ValueError("invalid")])
 def test_websocket_auth_rejects_invalid_access_token(monkeypatch, decode_error):
     monkeypatch.setattr(voice, "SessionLocal", lambda: FakeDb())

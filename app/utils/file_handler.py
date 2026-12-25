@@ -1,4 +1,5 @@
 import uuid
+from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 
 from fastapi import UploadFile, HTTPException
@@ -100,7 +101,7 @@ async def save_uploaded_file(
                         ),
                     )
 
-                buffer.write(chunk)
+                await run_in_threadpool(buffer.write,chunk)
 
     # -----------------------------------
     # CLEAN UP FAILED UPLOAD
@@ -110,7 +111,7 @@ async def save_uploaded_file(
             file_path.unlink()
         raise
 
-    except Exception:
+    except BaseException:
         if file_path.exists():
             file_path.unlink()
         raise

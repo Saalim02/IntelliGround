@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import os
+from contextvars import copy_context
 import time
 import logging
+from copy import deepcopy
+from functools import lru_cache
+from itertools import zip_longest
+from weakref import ref
 from concurrent.futures import ThreadPoolExecutor
 
 from app.services.bm25_service import document_identity
@@ -12,7 +17,7 @@ from app.services.document_registry_service import get_active_document
 from app.services.rrf_service import reciprocal_rank_fusion
 from app.services.reranker_service import get_reranker
 from app.services.vector_store_service import load_sparse_vectorstore, load_vectorstore, vectorstore_read_lock
-from app.services.embedding_service import embed_query_cached
+from app.services.embedding_service import embed_query_cached, _embedding_identity
 from app.services.performance_service import measure
 
 DENSE_CANDIDATE_COUNT = int(os.getenv("DENSE_CANDIDATE_COUNT", "20"))
@@ -23,6 +28,7 @@ RERANKER_CANDIDATE_LIMIT = int(os.getenv("RERANKER_CANDIDATE_LIMIT", "20"))
 FINAL_EVIDENCE_COUNT = int(os.getenv("FINAL_EVIDENCE_COUNT", "6"))
 
 logger = logging.getLogger(__name__)
+_search_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hybrid-retrieval")
 
 
 def _load_document_vectorstore(user_id: int, document_id: str):
@@ -111,9 +117,9 @@ def _empty(active_filename, message, *, timings=None):
 def _log_retrieval_stage(stage: str, results: list[dict], *, query: str, limit: int = 10) -> None:
     """Record enough ranked evidence to diagnose multilingual retrieval loss."""
     logger.info(
-        "qa retrieval trace stage=%s query=%r result_count=%d top=%s",
+        "qa retrieval trace stage=%s query_length=%d result_count=%d top=%s",
         stage,
-        query[:240],
+        len(query),
         len(results),
         [
             {
@@ -121,11 +127,38 @@ def _log_retrieval_stage(stage: str, results: list[dict], *, query: str, limit: 
                 "chunk_id": item.get("metadata", {}).get("chunk_id"),
                 "page": item.get("metadata", {}).get("page_number"),
                 "score": item.get("distance", item.get("dense_score", item.get("rrf_score", item.get("reranker_score")))),
-                "text": str(item.get("text", ""))[:240],
             }
             for rank, item in enumerate(results[:limit], start=1)
         ],
     )
+
+
+@lru_cache(maxsize=128)
+def _ranked_candidates(scope, index, method, query, limit):
+    """Index loaders replace immutable objects on version changes.
+
+    Weak references prevent cached rankings from keeping large indexes alive.
+    Scope includes the owner, document, PDF hash and embedding configuration.
+    Fusion and reranking always run with the current settings.
+    """
+    store = index()
+    if method == "sparse":
+        return store.search(query, limit)
+    if hasattr(store, "similarity_search_with_score_by_vector"):
+        return store.similarity_search_with_score_by_vector(list(embed_query_cached(query, scope)), limit)
+    return store.similarity_search_with_score(query, limit)
+
+
+def _merge_searches(futures, method, failures):
+    # Interleave equal ranks so expansion candidates can survive the RRF cutoff.
+    rankings = []
+    for future in futures:
+        try:
+            rankings.append(future.result())
+        except Exception as exc:
+            logger.warning("retrieval branch=%s error=%s", method, type(exc).__name__)
+            failures.append(method)
+    return [item for row in zip_longest(*rankings) for item in row if item is not None]
 
 
 def retrieve_relevant_chunks(
@@ -140,13 +173,14 @@ def retrieve_relevant_chunks(
     with vectorstore_read_lock(user_id, active_doc["active_doc_id"]):
         with measure("qa.dense_index_load"):
             dense_store = _load_document_vectorstore(user_id, active_doc["active_doc_id"])
-        if dense_store is None:
-            return _empty(active_filename, "Vector store is empty.")
-
-        total_chunks = len(dense_store.docstore._dict)
+        total_chunks = len(dense_store.docstore._dict) if dense_store is not None else 0
         legacy_top_k = get_dynamic_top_k(total_chunks)
         with measure("qa.bm25_index_load"):
             sparse_store = _load_document_sparse_store(user_id, active_doc["active_doc_id"])
+    if dense_store is None and sparse_store is None:
+        return _empty(active_filename, "Vector store is empty.")
+    scope = (user_id, active_doc["active_doc_id"], active_filename, active_doc.get("sha256"), _embedding_identity())
+    failures = []
     timings = {}
     dense_k = DENSE_CANDIDATE_COUNT if sparse_store else legacy_top_k
     queries = [query]
@@ -160,12 +194,7 @@ def retrieve_relevant_chunks(
         def dense_search(search_query):
             started = time.perf_counter()
             with measure("qa.dense_retrieval"):
-                if hasattr(dense_store, "similarity_search_with_score_by_vector"):
-                    result = dense_store.similarity_search_with_score_by_vector(
-                        list(embed_query_cached(search_query)), dense_k,
-                    )
-                else:
-                    result = dense_store.similarity_search_with_score(search_query, dense_k)
+                result = deepcopy(_ranked_candidates(scope, ref(dense_store), "dense", search_query, dense_k))
             stage_times["dense_ms"] = round((time.perf_counter() - started) * 1000, 3)
             return [
                 (document, score, search_query)
@@ -175,18 +204,17 @@ def retrieve_relevant_chunks(
         def sparse_search(search_query):
             started = time.perf_counter()
             with measure("qa.bm25_retrieval"):
-                result = sparse_store.search(search_query, SPARSE_CANDIDATE_COUNT)
+                result = deepcopy(_ranked_candidates(scope, ref(sparse_store), "sparse", search_query, SPARSE_CANDIDATE_COUNT))
             stage_times["sparse_ms"] = round((time.perf_counter() - started) * 1000, 3)
             return [
                 {**item, "_retrieval_query": search_query}
                 for item in result
             ]
 
-        with ThreadPoolExecutor(max_workers=max(2, len(queries) * 2), thread_name_prefix="hybrid-retrieval") as pool:
-            dense_futures = [pool.submit(dense_search, search_query) for search_query in queries]
-            sparse_futures = [pool.submit(sparse_search, search_query) for search_query in queries]
-            dense_pairs = [pair for future in dense_futures for pair in future.result()]
-            sparse_raw = [item for future in sparse_futures for item in future.result()]
+        dense_futures = [_search_pool.submit(copy_context().run, dense_search, q) for q in queries if dense_store is not None]
+        sparse_futures = [_search_pool.submit(copy_context().run, sparse_search, q) for q in queries]
+        dense_pairs = _merge_searches(dense_futures, "dense", failures)
+        sparse_raw = _merge_searches(sparse_futures, "sparse", failures)
     else:
         started = time.perf_counter()
         with measure("qa.dense_retrieval"):
@@ -196,7 +224,7 @@ def retrieve_relevant_chunks(
                     dense_pairs.extend(
                         (document, score, search_query)
                         for document, score in dense_store.similarity_search_with_score_by_vector(
-                            list(embed_query_cached(search_query)), k=dense_k,
+                            list(embed_query_cached(search_query, scope)), k=dense_k,
                         )
                     )
                 else:
@@ -207,6 +235,9 @@ def retrieve_relevant_chunks(
         dense_duration_ms = round((time.perf_counter() - started) * 1000, 3)
         sparse_raw = []
         stage_times = {"dense_ms": dense_duration_ms}
+    if logger.isEnabledFor(logging.INFO):
+        stats = _ranked_candidates.cache_info()
+        logger.info("retrieval ranking cache hits=%d misses=%d size=%d",stats.hits,stats.misses,stats.currsize)
     timings.update(stage_times)
     timings.setdefault("sparse_ms", 0.0)
     dense_by_identity = {}
@@ -260,6 +291,8 @@ def retrieve_relevant_chunks(
             reranked, reranker_status = reranker.rerank(query, fused[:RERANKER_CANDIDATE_LIMIT], FINAL_EVIDENCE_COUNT)
     _log_retrieval_stage("reranked", reranked, query=" | ".join(query_variants or [query]))
     timings["reranker_ms"] = round((time.perf_counter() - start) * 1000, 3)
+    if not reranked and (failures or dense_store is None):
+        return _empty(active_filename, "Retrieval unavailable.", timings=timings)
     if not reranked:
         return _empty(active_filename, "Answer not found in uploaded PDF.", timings=timings)
     score_key = "reranker_score" if reranker_status == "enabled_success" else "rrf_score"
@@ -272,3 +305,33 @@ def retrieve_relevant_chunks(
             "sparse_candidate_count": len(sparse_results), "fused_candidate_count": len(fused),
             "reranked_candidate_count": len(reranked), "retrieval_stage_timings": timings,
             "reranker_enabled": reranker.enabled, "reranker_status": reranker_status}
+
+
+def suggestion_evidence(user_id, active, suggestion):
+    """Re-read exact cited records, checking both document and index content."""
+    from app.services.question_provenance import metadata
+
+    if not suggestion or not active or suggestion.get("document_id") != active.get("active_doc_id"):
+        return []
+    ids = suggestion.get("supporting_chunk_ids")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 24 or not all(type(x) is int for x in ids):
+        return []
+    try:
+        with vectorstore_read_lock(user_id, active["active_doc_id"]):
+            index = _load_document_sparse_store(user_id, active["active_doc_id"])
+            if index is None:
+                return []
+            wanted = set(ids)
+            records = {r.metadata["chunk_id"]:r for r in index.records
+                       if r.metadata.get("chunk_id") in wanted and _active({"metadata":r.metadata}, active)}
+            if set(records) != wanted:
+                return []
+            chunks = [_chunk({"metadata":records[i].metadata, "text": records[i].text}, 0.0)
+                      for i in dict.fromkeys(ids)]
+            identity = metadata(active, suggestion["question"], suggestion["canonical_question"],
+                                suggestion["question_language"], chunks)
+            if any(suggestion.get(key) != value for key,value in identity.items()):
+                return []
+            return chunks
+    except (ValueError, TypeError, KeyError, OSError):
+        return []

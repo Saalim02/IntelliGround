@@ -8,6 +8,8 @@ behaviour used by the existing tests.
 
 import asyncio
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from http.cookies import SimpleCookie
 from typing import Any
 
@@ -20,6 +22,16 @@ import anyio.to_thread
 # cases should measure application behavior, while LangSmith-specific tests
 # explicitly enable tracing through monkeypatch.
 os.environ.setdefault("LANGSMITH_TRACING", "false")
+
+_test_runtime = TemporaryDirectory(prefix="intelliground-pytest-")
+_runtime = Path(_test_runtime.name)
+os.environ["INTELLIGROUND_STORAGE_DIR"] = str(_runtime / "storage")
+os.environ["INTELLIGROUND_LOG_DIR"] = str(_runtime / "logs")
+os.environ["DATABASE_URL"] = f"sqlite:///{_runtime / 'test.db'}"
+os.environ["OPENAI_API_KEY"] = "pytest-openai-key"
+os.environ["EVON_API_KEY"] = "pytest-evon-key"
+os.environ["GNANI_API_KEY"] = "pytest-gnani-key"
+os.environ["JWT_SECRET_KEY"] = "pytest-only-signing-key-at-least-32-characters"
 
 
 async def _run_sync_without_worker(

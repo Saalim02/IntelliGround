@@ -1,9 +1,13 @@
 
 import os
 from functools import lru_cache
+from threading import Lock
 
 from langchain_huggingface import HuggingFaceEmbeddings
 
+
+_model_lock = Lock()
+_inference_lock = Lock()
 
 EMBEDDING_PROVIDER = "huggingface"
 EMBEDDING_MODEL_NAME = "intfloat/multilingual-e5-small"
@@ -14,7 +18,7 @@ DOCUMENT_PROMPT = "passage: "
 QUERY_PROMPT = "query: "
 
 NORMALIZE_EMBEDDINGS = True
-EMBEDDING_BATCH_SIZE = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "64")))
+EMBEDDING_BATCH_SIZE = min(64, max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))))
 
 
 def _embedding_identity() -> tuple:
@@ -65,13 +69,16 @@ def _get_embedding_model_cached(
 
 
 def get_embedding_model():
-    return _get_embedding_model_cached(*_embedding_identity())
+    with _model_lock:
+        return _get_embedding_model_cached(*_embedding_identity())
 
 
 @lru_cache(maxsize=2048)
-def _embed_query_cached(query: str, *identity) -> tuple[float, ...]:
+def _embed_query_cached(query: str, scope, *identity) -> tuple[float, ...]:
     """Reuse embeddings only within one complete model configuration."""
-    vector = tuple(_get_embedding_model_cached(*identity).embed_query(query))
+    with _model_lock:
+        model = _get_embedding_model_cached(*identity)
+    vector = tuple(model.embed_query(query))
     expected_dimensions = identity[3]
     if len(vector) != expected_dimensions:
         raise ValueError(
@@ -80,5 +87,6 @@ def _embed_query_cached(query: str, *identity) -> tuple[float, ...]:
     return vector
 
 
-def embed_query_cached(query: str) -> tuple[float, ...]:
-    return _embed_query_cached(query, *_embedding_identity())
+def embed_query_cached(query: str, scope=None) -> tuple[float, ...]:
+    with _inference_lock:
+        return _embed_query_cached(query, scope, *_embedding_identity())

@@ -213,7 +213,11 @@ class BM25Index:
             for record in records
         ]
 
-        if BM25Okapi is not None and corpus:
+        # rank-bm25 cannot build an all-empty corpus: its average-IDF
+        # calculation divides by the number of indexed terms.  The fallback
+        # implementation handles this valid input and preserves the records.
+        has_tokens = any(corpus)
+        if BM25Okapi is not None and has_tokens:
             self._index = BM25Okapi(corpus)
         else:
             self._index = _FallbackBM25(corpus)
@@ -300,12 +304,19 @@ class BM25Index:
         for index in ranked_indices:
 
             score = float(scores[index])
-
-            # Do not return documents without a lexical match.
-            if not math.isfinite(score) or score <= 0:
-                continue
-
             record = self.records[index]
+
+            # rank-bm25 legitimately returns zero for a lexical match when a
+            # term occurs in exactly one document of a two-document corpus
+            # (its IDF is zero).  Filter by lexical membership, not by score,
+            # so exact matches are not silently lost.  Non-finite scores are
+            # still invalid and are never returned.
+            has_lexical_match = any(
+                token in record.tokens
+                for token in query_tokens
+            )
+            if not math.isfinite(score) or not has_lexical_match:
+                continue
 
             results.append(
                 {

@@ -1,4 +1,7 @@
 
+from fastapi import HTTPException
+from threading import Lock
+from app.services.performance_service import measure
 import os
 import re
 
@@ -362,9 +365,21 @@ def _available_ocr_languages(
 # OCR EXECUTION
 # --------------------------------------------------
 
+
+# PyMuPDF documents must not be used concurrently from different threads.
+pdf_lock = Lock()
+
+
+def check_page_size(page, scale):
+    rect = getattr(page, "rect", None)
+    if rect and (rect.width * rect.height * scale ** 2 > 24000000 or max(rect.width, rect.height) * scale > 32767):
+        raise ValueError("PDF page exceeds the safe rendering size.")
+
+
 def _perform_ocr(page, language: str) -> str:
     """Render a PDF page and perform OCR."""
 
+    check_page_size(page, 300 / 72)
     pix = page.get_pixmap(
         dpi=300,
         alpha=False,
@@ -394,6 +409,7 @@ def extract_text_from_pdf(
     pdf_path: str,
     language_hint: str = "auto",
     progress_callback=None,
+    ocr_callback=None,
 ) -> dict:
     """
     Extract text using native extraction first and OCR fallback.
@@ -431,7 +447,10 @@ def extract_text_from_pdf(
     try:
         doc = fitz.open(pdf_path)
 
+        if not getattr(doc, "is_pdf", True) or getattr(doc, "needs_pass", False):
+            raise ValueError("Invalid or unreadable PDF.")
         total_pages = len(doc)
+        characters = 0
 
         pages_data = []
 
@@ -466,6 +485,8 @@ def extract_text_from_pdf(
 
                 continue
 
+            if not native_text:
+                check_page_size(page, 1)
             # Skip visually blank pages.
             if _is_visually_blank(page, native_text):
                 pages_data.append({
@@ -480,8 +501,11 @@ def extract_text_from_pdf(
                 continue
 
             # OCR fallback when native extraction is unusable.
-            if _needs_ocr(page, native_text):
+            if not native_text or _needs_ocr(page, native_text):
 
+                check_page_size(page,300/72)
+                if ocr_callback:
+                    ocr_callback(page_number, total_pages)
                 requested_language = _detect_ocr_language(
                     page,
                     native_text,
@@ -493,10 +517,8 @@ def extract_text_from_pdf(
                     strict=(language_hint != "auto"),
                 )
 
-                extracted_text = _perform_ocr(
-                    page,
-                    actual_language,
-                )
+                with measure("ingestion.ocr"):
+                    extracted_text = _perform_ocr(page, actual_language)
 
                 pages_data.append({
                     "page_number": page_number,
@@ -513,6 +535,9 @@ def extract_text_from_pdf(
                     "extraction_method": "native",
                 })
 
+            characters += len(pages_data[-1]["text"])
+            if characters > 12_000_000:
+                raise ValueError("PDF exceeds the extracted text safety budget.")
             if progress_callback is not None:
                 progress_callback(page_number, total_pages)
 
@@ -521,12 +546,12 @@ def extract_text_from_pdf(
             "total_pages": total_pages,
         }
 
-    except ValueError:
+    except (ValueError, HTTPException):
         raise
 
     except Exception as e:
         raise ValueError(
-            f"Invalid or unreadable PDF: {str(e)}"
+            "Invalid or unreadable PDF."
         ) from e
 
     finally:

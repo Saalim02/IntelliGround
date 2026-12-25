@@ -54,10 +54,23 @@ def test_short_factual_question_uses_document_fallback():
     assert result.retrieval_strategy == "HYBRID"
 
 
-def test_known_external_question_is_out_of_scope_without_facts():
+def test_known_external_current_information_is_non_rag_without_facts():
     result = classify_intent("What is the weather today?")
-    assert result.intent is IntentType.OUT_OF_SCOPE
+    # CURRENT_INFORMATION is the more specific routing label.  The
+    # orchestration layer treats it as non-RAG/out-of-scope for this backend,
+    # while retaining the distinction for future provider-backed capabilities.
+    assert result.intent is IntentType.CURRENT_INFORMATION
     assert result.requires_retrieval is False
+
+
+def test_current_information_and_out_of_scope_both_avoid_document_retrieval():
+    current = classify_intent("What is the weather today?")
+    unsupported = classify_intent("Tell me a joke.")
+
+    assert current.intent is IntentType.CURRENT_INFORMATION
+    assert unsupported.intent is IntentType.OUT_OF_SCOPE
+    assert not current.requires_retrieval
+    assert not unsupported.requires_retrieval
 
 
 def test_multilingual_greetings_document_questions_and_pages():

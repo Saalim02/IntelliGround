@@ -8,6 +8,9 @@ from app.services.evaluation.judge_service import get_judge_llm
 
 ANSWER_CORRECTNESS_PROMPT = """
 You are an evaluation model for an evidence-based RAG system.
+Compare meaning across languages and scripts. Accept faithful translations
+and transliterations. Check entities, units, quantities, scope and negation
+against the original sources. Reject unsupported inferences even if words match.
 
 Your task is to evaluate whether the supplied answer correctly answers
 the user's question using the supplied retrieved evidence.
@@ -18,6 +21,7 @@ Rules:
 - Do not use outside knowledge.
 - The answer must directly address the user's question.
 - The answer must be factually consistent with the supplied evidence.
+- Interpret the question at the level of specificity supported by the document. A room is a complete location answer when the document specifies that room and no broader venue is requested. Do not require an address, city, or other facts absent from the document unless explicitly requested. Penalize missing requested relationships and unsupported additions.
 - Do not reward an answer merely because it contains information
   related to the question.
 - Penalize answers that omit important information needed to answer

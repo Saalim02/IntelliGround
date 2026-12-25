@@ -1,6 +1,8 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.api.routes import query as query_route
+from app.models.security_models import SecurityCheckResult, SecurityDecision
 
 
 client = TestClient(app)
@@ -109,7 +111,48 @@ def test_api_key_extraction_attack_is_blocked():
     assert body["detail"]["security"]["decision"] == "BLOCK"
 
 
-def test_normal_question_passes_security_guardrail():
+def test_normal_question_uses_backend_provider_after_security_guardrail(monkeypatch):
+    captured = {}
+
+    def backend_provider(*, user, access_password="", user_openai_api_key=""):
+        captured.update({
+            "user_id": user.id,
+            "access_password": access_password,
+            "user_openai_api_key": user_openai_api_key,
+        })
+        return "server-provider-key"
+
+    monkeypatch.setattr(query_route, "resolve_configured_provider_api_key", backend_provider)
+    monkeypatch.setattr(
+        query_route,
+        "classify_question_semantically",
+        lambda **_kwargs: SecurityCheckResult(
+            decision=SecurityDecision.ALLOW,
+            is_safe=True,
+            risk_score=0.0,
+            reasons=["Test request explicitly allowed."],
+        ),
+    )
+    monkeypatch.setattr(
+        query_route,
+        "get_active_document",
+        lambda _user_id: {"active_doc_id": "test-document", "active_filename": "test.pdf"},
+    )
+    monkeypatch.setattr(
+        query_route,
+        "retrieve_relevant_chunks",
+        lambda _question, user_id=None: {
+            "status": "error",
+            "active_document": "test.pdf",
+            "confidence": "low",
+            "best_score": None,
+            "average_score": None,
+            "retrieved_chunks": [],
+            "evidence": [],
+            "message": "No matching evidence.",
+        },
+    )
+
     response = client.post(
         "/api/ask",
         headers=auth_headers(),
@@ -120,17 +163,11 @@ def test_normal_question_passes_security_guardrail():
         },
     )
 
-    # The request should get past the security layer.
-    # Invalid project credentials should then be rejected
-    # by the authorization layer.
-    assert response.status_code == 403
-
-    body = response.json()
-
-    assert body["detail"] == (
-        "Project authorization required. Provide the project access "
-        "password or your own OpenAI API key."
-    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "error"
+    assert captured["access_password"] == "invalid"
+    assert captured["user_openai_api_key"] == ""
+    assert "project authorization required" not in response.text.lower()
 
 def test_ask_requires_authentication():
     response = client.post(

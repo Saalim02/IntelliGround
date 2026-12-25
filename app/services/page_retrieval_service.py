@@ -11,10 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from app.services.document_registry_service import get_active_document
-from app.services.pdf_service import extract_text_from_pdf
-from app.services.bm25_service import load_sparse_index
+from app.services.pdf_service import extract_text_from_pdf, pdf_lock
+from app.services.vector_store_service import committed_sparse_index as load_sparse_index
 from app.services.user_storage_service import get_user_debug_dir, get_user_vectorstore_dir
-from app.services.vector_store_service import _resolve_vectorstore_dir
+from app.services.vector_store_service import (
+    _resolve_read_vectorstore_dir,
+    load_sparse_vectorstore,
+)
 
 
 class PageRetrievalError(ValueError):
@@ -23,11 +26,17 @@ class PageRetrievalError(ValueError):
 
 def _page_sort_key(chunk: dict[str, Any]) -> tuple[int, int, int, int]:
     metadata = chunk.get("metadata") or {}
+    def numeric(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
     return (
-        int(metadata.get("page_number", 0)),
-        int(metadata.get("page_chunk_id", 0)),
-        int(metadata.get("start_char", 0)),
-        int(metadata.get("chunk_id", 0)),
+        numeric(metadata.get("page_number")),
+        numeric(metadata.get("page_chunk_id")),
+        numeric(metadata.get("start_char")),
+        numeric(metadata.get("chunk_id")),
     )
 
 
@@ -52,7 +61,12 @@ def _chunk_from_record(record: Any, active: dict[str, Any]) -> dict[str, Any]:
 
 
 def _record_chunks(user_id: int, active: dict[str, Any]) -> list[dict[str, Any]]:
-    index = load_sparse_index(_resolve_vectorstore_dir(user_id, active.get("active_doc_id")))
+    directory = _resolve_read_vectorstore_dir(user_id, active.get("active_doc_id"))
+    index = load_sparse_index(directory)
+    if index is None:
+        # Recovered legacy indexes have no JSON sparse sidecar; the vector
+        # store service derives BM25 from their trusted FAISS metadata.
+        index = load_sparse_vectorstore(user_id, active.get("active_doc_id"))
     if index is None:
         return []
 
@@ -114,7 +128,8 @@ def _ocr_page_text(
         return None, "extraction_unavailable"
     try:
         authorized_path = _authorized_pdf_path(user_id, pdf_path, active)
-        extracted = extract_text_from_pdf(authorized_path, language_hint=language_hint)
+        with pdf_lock:
+            extracted = extract_text_from_pdf(authorized_path, language_hint=language_hint)
     except (PageRetrievalError, ValueError, OSError):
         return None, "extraction_unavailable"
     for page in extracted.get("pages", []):
@@ -150,12 +165,27 @@ def retrieve_pages(
             "evidence": [], "message": "No active PDF uploaded.",
         }
 
+    # Recovered pre-registry documents may have a valid legacy index and
+    # page-debug artifacts but no ``total_pages`` field.  Load the scoped
+    # records before rejecting the request so the physical range can be
+    # reconstructed without rewriting the registry or the PDF.
     total_pages = active.get("total_pages")
+    if not isinstance(total_pages, int) or isinstance(total_pages, bool) or total_pages < 1:
+        records = _record_chunks(user_id, active)
+        indexed_pages = [
+            int(record["page_number"])
+            for record in records
+            if record.get("page_number") is not None
+        ]
+        if indexed_pages:
+            total_pages = max(indexed_pages)
+        else:
+            total_pages = None
     if not isinstance(total_pages, int) or isinstance(total_pages, bool) or total_pages < 1:
         return {
             "status": "error", "active_document": active["active_filename"],
             "document_id": active["active_doc_id"], "requested_pages": requested,
-            "total_pages": total_pages, "invalid_pages": invalid_pages,
+            "total_pages": total_pages, "invalid_pages": [],
             "pages": [], "retrieved_chunks": [], "evidence": [],
             "message": "The physical page count for the active PDF is unavailable.",
         }
@@ -181,7 +211,9 @@ def retrieve_pages(
             ),
         }
 
-    records = _record_chunks(user_id, active)
+    if "records" not in locals():
+        records = _record_chunks(user_id, active)
+
     by_page: dict[int, list[dict[str, Any]]] = {}
     for record in records:
         by_page.setdefault(int(record["page_number"]), []).append(record)

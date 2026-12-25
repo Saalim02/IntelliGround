@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from typing import List, Optional, Literal
 
 from app.models.evaluation_models import (
@@ -10,6 +10,10 @@ from app.models.evaluation_models import (
 
 class QueryRequest(BaseModel):
     question: str
+    document_id: Optional[str] = None
+    _voice_document_state: str | None = PrivateAttr(default=None)
+    _voice_override: str | None = PrivateAttr(default=None)
+    _saved_question: dict | None = PrivateAttr(default=None)
     access_password: Optional[str] = ""
     user_openai_api_key: Optional[str] = ""
     query_language: Optional[str] = None
@@ -76,8 +80,13 @@ class AnswerFeedbackRequest(BaseModel):
 
 
 class QueryResponse(BaseModel):
+    failure_code: Optional[str] = None
+    retrieval_strategy: Optional[str] = None
+    retrieval_query_language: Optional[str] = None
+    suggestion_status: Optional[str] = None
     status: str
     active_document: Optional[str]
+    document_id: Optional[str] = None
     question: str
     question_type: str
     answer: Optional[str]

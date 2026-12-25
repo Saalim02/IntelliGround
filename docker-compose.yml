@@ -18,16 +18,30 @@ services:
 
     environment:
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:8501}
-      LOCAL_DEV_AUTH_BYPASS: ${LOCAL_DEV_AUTH_BYPASS:-true}
-      LLM_PRIMARY_PROVIDER: ${LLM_PRIMARY_PROVIDER:-openai}
+      # Authentication must remain database-backed by default.  Enabling the
+      # local development identity is an explicit opt-in for local-only runs.
+      LOCAL_DEV_AUTH_BYPASS: ${LOCAL_DEV_AUTH_BYPASS:-false}
+      LLM_PRIMARY_PROVIDER: ${LLM_PRIMARY_PROVIDER:-evon}
       LLM_FALLBACK_PROVIDER: ${LLM_FALLBACK_PROVIDER:-openai}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
-      EVON_MODEL: ${EVON_MODEL:-gnani-evon-v3.3}
-      LLM_REQUEST_TIMEOUT_SECONDS: ${LLM_REQUEST_TIMEOUT_SECONDS:-60}
+      EVON_MODEL: ${EVON_MODEL:-evon-v3.5}
+      LLM_REQUEST_TIMEOUT_SECONDS: ${LLM_REQUEST_TIMEOUT_SECONDS:-30}
       LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-1}
 
     volumes:
-      - ./storage:/app/storage
+      # The recovered database, user-scoped documents, and vector indexes live
+      # in the original IntelliGround storage tree.  Keep this absolute so a
+      # missing project-local directory cannot silently create a new database.
+      - /home/saalim/linux_projects/IntelliGround/IntelliGround/storage:/app/storage
       - ./logs:/app/logs
+      # Keep the embedding model cache across safe backend recreation. This
+      # contains model weights only; recovered application storage remains
+      # mounted separately above.
+      - embedding_model_cache:/home/appuser/.cache/huggingface
 
     restart: unless-stopped
+
+volumes:
+  embedding_model_cache:
+    external: true
+    name: intelliground-hf-cache

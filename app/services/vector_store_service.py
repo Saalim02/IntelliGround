@@ -2,6 +2,7 @@
 import json
 import fcntl
 import logging
+import pickle
 import shutil
 import tempfile
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from langchain_community.vectorstores import FAISS
 
 from app.services.embedding_service import (
     get_embedding_model,
+    _inference_lock,
     EMBEDDING_BATCH_SIZE,
     EMBEDDING_PROVIDER,
     EMBEDDING_MODEL_NAME,
@@ -23,7 +25,8 @@ from app.services.embedding_service import (
     NORMALIZE_EMBEDDINGS,
 )
 
-from app.core.config import VECTORSTORE_DIR
+from app.services.performance_service import measure
+from app.core.config import STORAGE_DIR, VECTORSTORE_DIR
 from app.services.user_storage_service import get_user_document_vectorstore_dir, get_user_vectorstore_dir
 from app.services.bm25_service import (
     BM25Index,
@@ -49,13 +52,18 @@ class _BatchedEmbeddings:
         total = len(texts)
         if not total:
             return []
+        # Encode equal chunks once but retain every page and citation in FAISS.
+        distinct = sorted(dict.fromkeys(texts),key=len)
+        total = len(distinct)
         batch_count = (total + self._batch_size - 1) // self._batch_size
         vectors = []
         for batch_number, start in enumerate(range(0, total, self._batch_size), start=1):
-            vectors.extend(self._embeddings.embed_documents(texts[start:start + self._batch_size]))
+            with _inference_lock, measure("ingestion.embedding_batch"):
+                vectors.extend(self._embeddings.embed_documents(distinct[start:start + self._batch_size]))
             if self._progress_callback:
                 self._progress_callback(batch_number, batch_count)
-        return vectors
+        lookup = dict(zip(distinct,vectors,strict=True))
+        return [lookup[text] for text in texts]
 
     def embed_query(self, text):
         return self._embeddings.embed_query(text)
@@ -219,6 +227,20 @@ def _get_vectorstore_dir(
     return get_user_vectorstore_dir(user_id)
 
 
+def _legacy_vectorstore_dir(user_id: int) -> Path:
+    """Return the pre-document-namespace index directory for one user."""
+    return STORAGE_DIR / "users" / str(int(user_id)) / "vectorstore"
+
+
+def _has_legacy_vectorstore(user_id: int) -> bool:
+    """Detect a readable legacy FAISS index without creating new paths."""
+    directory = _legacy_vectorstore_dir(user_id)
+    return (
+        (directory / "index.faiss").is_file()
+        and (directory / "index.pkl").is_file()
+    )
+
+
 def _resolve_vectorstore_dir(user_id: int | None = None, document_id: str | None = None) -> Path:
     """Keep older injected directory resolvers working during migration."""
     try:
@@ -227,12 +249,28 @@ def _resolve_vectorstore_dir(user_id: int | None = None, document_id: str | None
         return _get_vectorstore_dir(user_id)
 
 
+def _resolve_read_vectorstore_dir(user_id: int | None = None, document_id: str | None = None) -> Path:
+    """Resolve current indexes, then fall back to the preserved legacy layout."""
+    if user_id is not None and document_id:
+        current = STORAGE_DIR / "users" / str(int(user_id)) / "vectorstores" / str(document_id)
+    else:
+        current = _resolve_vectorstore_dir(user_id, document_id)
+    if current.exists() or user_id is None or not _has_legacy_vectorstore(user_id):
+        return current
+    return _legacy_vectorstore_dir(user_id)
+
+
 @contextmanager
 def vectorstore_read_lock(user_id: int | None = None, document_id: str | None = None):
     """Prevent reads from interleaving with transactional index replacement."""
-    vectorstore_dir = _resolve_vectorstore_dir(user_id, document_id)
-    vectorstore_dir.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = vectorstore_dir.parent / ".vectorstore.lock"
+    vectorstore_dir = _resolve_read_vectorstore_dir(user_id, document_id)
+    if user_id is not None and vectorstore_dir == _legacy_vectorstore_dir(user_id):
+        # Recovered archives can be intentionally read-only for appuser; do
+        # not require write access merely to create a coordination lock.
+        lock_file = Path("/tmp") / f"intelliground-vectorstore-{int(user_id)}.lock"
+    else:
+        vectorstore_dir.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = vectorstore_dir.parent / ".vectorstore.lock"
     with lock_file.open("a+") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
         try:
@@ -243,7 +281,9 @@ def vectorstore_read_lock(user_id: int | None = None, document_id: str | None = 
 
 def document_vectorstore_available(user_id: int, document_id: str) -> bool:
     """Return whether a complete, compatible per-document index exists."""
-    vectorstore_dir = _resolve_vectorstore_dir(user_id, document_id)
+    vectorstore_dir = _resolve_read_vectorstore_dir(user_id, document_id)
+    if vectorstore_dir == _legacy_vectorstore_dir(user_id):
+        return _has_legacy_vectorstore(user_id)
     return (
         vectorstore_dir.is_dir()
         and _has_compatible_embedding_manifest(vectorstore_dir)
@@ -255,10 +295,10 @@ def document_vectorstore_available(user_id: int, document_id: str) -> bool:
 
 def document_vectorstore_matches_identity(user_id: int, document_id: str, filename: str) -> bool:
     """Verify sparse metadata belongs to the requested document namespace."""
-    vectorstore_dir = _resolve_vectorstore_dir(user_id, document_id)
+    vectorstore_dir = _resolve_read_vectorstore_dir(user_id, document_id)
     if not document_vectorstore_available(user_id, document_id):
         return False
-    index = load_sparse_index(vectorstore_dir)
+    index = load_sparse_vectorstore(user_id, document_id=document_id)
     if index is None or not index.records:
         return False
     return all(
@@ -340,6 +380,7 @@ class VectorStoreTransaction:
         self.staged_dir = staged_dir
         self.backup_dir = None
         self.lock_file = None
+        self.lock_handle = None
         self.installed = False
         self.committed = False
 
@@ -412,6 +453,16 @@ class VectorStoreTransaction:
         return False
 
 
+def validate_staged_indexes(transaction, expected_count):
+    """Check both index files and the model contract before installation."""
+    folder = transaction.staged_dir
+    required = ("index.faiss","index.pkl",SPARSE_INDEX_FILENAME)
+    if (not _has_compatible_embedding_manifest(folder)
+        or any(not (folder/name).is_file() or not (folder/name).stat().st_size for name in required)
+        or transaction.vectorstore.index.ntotal != expected_count):
+        raise ValueError("Incomplete staged document index.")
+
+
 def begin_vectorstore_transaction(
     documents: list,
     user_id: int | None = None,
@@ -431,9 +482,11 @@ def begin_vectorstore_transaction(
         prefix=".vectorstore_tmp_", dir=str(vectorstore_dir.parent)
     ))
     try:
-        vectorstore.save_local(str(staged_dir))
+        with measure("ingestion.faiss_save"):
+            vectorstore.save_local(str(staged_dir))
         _write_embedding_manifest(staged_dir)
-        save_sparse_index(BM25Index.from_documents(documents), staged_dir)
+        with measure("ingestion.bm25"):
+            save_sparse_index(BM25Index.from_documents(documents), staged_dir)
     except Exception:
         shutil.rmtree(staged_dir, ignore_errors=True)
         raise
@@ -457,18 +510,21 @@ def load_vectorstore(
     Old indexes without a manifest are rejected.
     """
 
-    vectorstore_dir = _resolve_vectorstore_dir(user_id, document_id)
+    vectorstore_dir = _resolve_read_vectorstore_dir(user_id, document_id)
 
     with vectorstore_read_lock(user_id, document_id):
-        if not vectorstore_dir.exists() or not _has_compatible_embedding_manifest(vectorstore_dir):
+        legacy = user_id is not None and vectorstore_dir == _legacy_vectorstore_dir(user_id)
+        if not vectorstore_dir.exists() or (
+            not legacy and not _has_compatible_embedding_manifest(vectorstore_dir)
+        ):
             return None
         try:
-            files = [
-                vectorstore_dir / "index.faiss",
-                vectorstore_dir / "index.pkl",
-                vectorstore_dir / EMBEDDING_MANIFEST_FILENAME,
-                vectorstore_dir / SPARSE_INDEX_FILENAME,
-            ]
+            files = [vectorstore_dir / "index.faiss", vectorstore_dir / "index.pkl"]
+            if not legacy:
+                files.extend([
+                    vectorstore_dir / EMBEDDING_MANIFEST_FILENAME,
+                    vectorstore_dir / SPARSE_INDEX_FILENAME,
+                ])
             stats = tuple(
                 (path.stat().st_ino, path.stat().st_mtime_ns, path.stat().st_size)
                 for path in files
@@ -482,7 +538,7 @@ def load_vectorstore(
             return None
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=8)
 def _load_vectorstore_cached(user_id: int | None, document_id: str | None, index_version: tuple, directory: str):
     """Reuse an immutable, explicitly user/document/version-scoped index."""
     del user_id, document_id, index_version
@@ -495,10 +551,29 @@ def _load_vectorstore_cached(user_id: int | None, document_id: str | None, index
 
 def load_sparse_vectorstore(user_id: int | None = None, document_id: str | None = None):
     """Load the sparse index from the same committed directory as FAISS."""
-    vectorstore_dir = _resolve_vectorstore_dir(user_id, document_id)
-    if not vectorstore_dir.exists() or not _has_compatible_embedding_manifest(vectorstore_dir):
+    vectorstore_dir = _resolve_read_vectorstore_dir(user_id, document_id)
+    legacy = user_id is not None and vectorstore_dir == _legacy_vectorstore_dir(user_id)
+    if not vectorstore_dir.exists() or (
+        not legacy and not _has_compatible_embedding_manifest(vectorstore_dir)
+    ):
         return None
     sparse_path = vectorstore_dir / SPARSE_INDEX_FILENAME
+    if legacy and not sparse_path.is_file():
+        dense = load_vectorstore(user_id, document_id=document_id)
+        if dense is not None:
+            documents = list(getattr(dense.docstore, "_dict", {}).values())
+        else:
+            # Legacy indexes predate the manifest/sparse sidecar.  The FAISS
+            # metadata pickle already contains the exact chunk documents, so
+            # rebuild BM25 in memory without requiring the embedding model or
+            # writing a regenerated index.
+            try:
+                with (vectorstore_dir / "index.pkl").open("rb") as handle:
+                    docstore, _ = pickle.load(handle)
+                documents = list(getattr(docstore, "_dict", {}).values())
+            except Exception:
+                return None
+        return BM25Index.from_documents(documents)
     try:
         stat = sparse_path.stat()
     except OSError:
@@ -508,7 +583,7 @@ def load_sparse_vectorstore(user_id: int | None = None, document_id: str | None 
     )
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=8)
 def _load_sparse_index_cached(
     directory: str,
     modified_ns: int,
@@ -521,3 +596,11 @@ def _load_sparse_index_cached(
     # stale records, while repeated queries avoid JSON parsing and BM25 setup.
     del modified_ns, size, inode
     return load_sparse_index(Path(directory))
+
+def committed_sparse_index(directory: Path):
+    """Versioned, immutable sparse records for direct page and panel reads."""
+    try:
+        stat = (directory / SPARSE_INDEX_FILENAME).stat()
+    except OSError:
+        return None
+    return _load_sparse_index_cached(str(directory),stat.st_mtime_ns,stat.st_size,stat.st_ino)

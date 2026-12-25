@@ -52,6 +52,7 @@ def test_preferences_are_isolated_per_user():
         saved = voice.get_voice_preference(first, db)
         assert saved["voice_id"] == voice_id
         assert saved["response_emotion"] == "PROFESSIONAL"
+        assert saved["supported_emotions"] == ["AUTO"]
         assert voice.get_voice_preference(second, db)["voice_id"] is None
     finally:
         db.close()

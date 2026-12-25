@@ -83,3 +83,16 @@ def test_urdu_detection_is_preserved_but_provider_capability_remains_explicit():
     assert detect_voice_response_language("آپ کیسے ہیں؟", "en") == "ur"
     assert provider_capability("prisma_stt", "ur") == "unsupported"
     assert provider_capability("timbre_tts", "ur") == "unsupported"
+
+
+def test_shared_devanagari_words_do_not_force_wrong_language():
+    from app.services.language_registry import devanagari_language
+
+    assert devanagari_language("कार्यशाळा कधी सुरू होते?") == "mr"
+    assert devanagari_language("कार्यशाला कब शुरू होती है?") == "hi"
+    assert devanagari_language("होते होती") is None
+
+
+def test_unknown_script_is_not_counted_as_english_confidence():
+    result = detect_voice_language("API 日本語中文測試文字日本語", "kn")
+    assert result["language"] == "und"

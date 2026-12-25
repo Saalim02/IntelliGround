@@ -6,7 +6,7 @@ from app.models.query_models import QueryRequest
 from app.models.question_suggestion_models import SuggestedQuestionsResponse
 
 from app.services.security.auth_dependencies import get_current_user
-from app.services.security.rag_authorization import resolve_authorized_api_key
+from app.services.security.rag_authorization import resolve_configured_provider_api_key
 from app.services.question_suggestion_service import generate_suggested_questions
 from app.services.language_registry import validate_language
 
@@ -36,11 +36,7 @@ def get_suggested_questions(
         "suggested questions request diagnostics: user_id=%s received_response_language=%s",
         current_user.id, response_language or "persisted_default",
     )
-    api_key = resolve_authorized_api_key(
-        user=current_user,
-        access_password=request.access_password,
-        user_openai_api_key=request.user_openai_api_key,
-    )
+    api_key = resolve_configured_provider_api_key(user=current_user)
 
     return generate_suggested_questions(
         api_key,

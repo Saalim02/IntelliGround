@@ -33,7 +33,7 @@ def evaluate_citation_quality(
     }
 
     retrieved_chunk_ids = {
-        chunk.get("chunk_id")
+        (chunk.get("page_number"), chunk.get("chunk_id"))
         for chunk in retrieved_chunks
         if chunk.get("chunk_id") is not None
     }
@@ -55,7 +55,7 @@ def evaluate_citation_quality(
 
         chunk_valid = (
             chunk_id is None
-            or chunk_id in retrieved_chunk_ids
+            or (page_number, chunk_id) in retrieved_chunk_ids
         )
 
         if page_valid and chunk_valid:

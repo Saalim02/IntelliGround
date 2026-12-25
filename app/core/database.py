@@ -1,14 +1,13 @@
 import os
-from pathlib import Path
 
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-from app.core.config import BASE_DIR
+from app.core.config import STORAGE_DIR
 
 
 DEFAULT_DATABASE_URL = (
-    f"sqlite:///{Path(BASE_DIR) / 'storage' / 'app.db'}"
+    f"sqlite:///{STORAGE_DIR / 'app.db'}"
 )
 
 DATABASE_URL = os.getenv(

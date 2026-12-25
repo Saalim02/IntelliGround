@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 from fastapi.testclient import TestClient
@@ -12,6 +13,19 @@ from app.services.response_length import (
     response_length_max_tokens,
 )
 from app.services import document_intelligence_service as intelligence
+
+
+@pytest.fixture(autouse=True)
+def route_active_document(monkeypatch):
+    """Give route contract tests a deterministic active document identity."""
+    monkeypatch.setattr(
+        "app.api.routes.document_intelligence.get_active_document",
+        lambda _user_id: {
+            "active_doc_id": "source-doc",
+            "active_filename": "source.pdf",
+            "evidence_language": "te",
+        },
+    )
 
 
 def test_document_generation_targets_follow_response_length_and_evidence_capacity():
@@ -84,7 +98,7 @@ def test_all_document_intelligence_endpoints_forward_response_length(monkeypatch
     captured = {}
     try:
         monkeypatch.setattr(
-            "app.api.routes.document_intelligence.resolve_authorized_api_key",
+            "app.api.routes.document_intelligence.resolve_configured_provider_api_key",
             lambda **_kwargs: "test-key",
         )
 
@@ -123,5 +137,96 @@ def test_all_document_intelligence_endpoints_forward_response_length(monkeypatch
         assert result.status_code == 200, result.text
         assert captured[endpoint] == length
         assert result.json()["response_length"] == length
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+def test_summary_regeneration_uses_new_length_and_preserves_language(monkeypatch):
+    user = User(id=902, email="summary-length@example.com", is_active=True)
+    app.dependency_overrides[get_current_user] = lambda: user
+    calls = []
+    persisted = []
+    try:
+        monkeypatch.setattr(
+            "app.api.routes.document_intelligence.resolve_configured_provider_api_key",
+            lambda **_kwargs: "test-key",
+        )
+
+        def generate(_user_id, _api_key, *, response_language=None, response_length="medium"):
+            calls.append((response_language, response_length))
+            return {
+                "status": "success", "active_document": "source.pdf",
+                "response_language": response_language, "response_length": response_length,
+                "short_summary": f"Short {response_length}",
+                "detailed_summary": f"Detailed {response_length}",
+                "evidence": [], "main_conclusions": [], "topics": [],
+                "unsupported_items": [], "message": "ok",
+            }
+
+        def owned_conversation(_db, owner, conversation_id):
+            assert owner.id == user.id and conversation_id == "conversation-1"
+            return SimpleNamespace(id=conversation_id, document_id="source-doc", document_name="source.pdf")
+
+        monkeypatch.setattr("app.api.routes.document_intelligence.get_owned_conversation", owned_conversation)
+
+        def persist(request, _user, _db, _kind, result, language):
+            persisted.append(result.copy())
+            result = dict(result)
+            result["conversation_id"] = request.conversation_id or "conversation-1"
+            return result
+
+        monkeypatch.setattr("app.api.routes.document_intelligence.generate_document_summary", generate)
+        monkeypatch.setattr("app.api.routes.document_intelligence._persist_panel", persist)
+        client = TestClient(app)
+
+        medium = client.post(
+            "/api/document/summary",
+            json={"document_id": "source-doc", "response_language": "ta", "response_length": "medium"},
+        )
+        large = client.post(
+            "/api/document/summary",
+            json={"document_id": "source-doc", "conversation_id": "conversation-1", "response_language": "ta", "response_length": "large"},
+        )
+        short = client.post(
+            "/api/document/summary",
+            json={"document_id": "source-doc", "conversation_id": "conversation-1", "response_language": "ta", "response_length": "short"},
+        )
+
+        assert medium.status_code == large.status_code == short.status_code == 200
+        assert calls == [("ta", "medium"), ("ta", "large"), ("ta", "short")]
+        assert medium.json()["detailed_summary"] == "Detailed medium"
+        assert large.json()["detailed_summary"] == "Detailed large"
+        assert short.json()["detailed_summary"] == "Detailed short"
+        assert large.json()["response_language"] == short.json()["response_language"] == "ta"
+        assert [item["response_length"] for item in persisted] == ["medium", "large", "short"]
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+
+def test_failed_summary_regeneration_does_not_persist_replacement(monkeypatch):
+    user = User(id=903, email="summary-failure@example.com", is_active=True)
+    app.dependency_overrides[get_current_user] = lambda: user
+    persisted = []
+    try:
+        monkeypatch.setattr(
+            "app.api.routes.document_intelligence.resolve_configured_provider_api_key",
+            lambda **_kwargs: "test-key",
+        )
+        monkeypatch.setattr(
+            "app.api.routes.document_intelligence._persist_panel",
+            lambda *args: persisted.append(args[4]),
+        )
+        monkeypatch.setattr(
+            "app.api.routes.document_intelligence.generate_document_summary",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("generation failed")),
+        )
+
+        response = TestClient(app).post(
+            "/api/document/summary",
+            json={"document_id": "source-doc", "response_language": "en", "response_length": "short"},
+        )
+
+        assert response.status_code == 503
+        assert persisted == []
     finally:
         app.dependency_overrides.pop(get_current_user, None)

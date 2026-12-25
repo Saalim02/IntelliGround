@@ -54,8 +54,8 @@ Typical uses include policy and legal-document exploration, multilingual study m
 | Reranking | Optional | Cross-encoder reranking is disabled by default and depends on local model availability. |
 | Grounded answers and citations | Implemented | Active-document evidence returns page/chunk/paragraph metadata where available. |
 | Summaries, topics and questions | Implemented | On-demand document intelligence uses the same evidence boundary. |
-| LLM providers | Implemented/configuration-dependent | OpenAI is supported; an Evon adapter exists for an explicitly configured compatible endpoint. |
-| Provider fallback | Implemented | Retryable primary-provider failures can use a separately configured fallback. |
+| LLM providers | Configuration-dependent | Gnani Evon v3.5 is the generation default. OpenAI is the automatic fallback. |
+| Provider fallback | Implemented | The router validates candidates and reuses the original prompt and authorized evidence when it switches providers. |
 | Voice STT/TTS | Implemented/configuration-dependent | Gnani Prisma STT and Timbre TTS adapters support REST and WebSocket paths. |
 | Voice streaming | Implemented in application code | Browser PCM capture, FastAPI WebSocket sessions, interruption handling and streamed playback. |
 | Emotion-aware behavior | Implemented as response state | Emotion affects delivery guidance and UI state. A generic Timbre emotion field is not claimed or sent. |
@@ -185,11 +185,11 @@ npm install
 cd ../..
 ~~~
 
-The repository does not contain a checked-in .env.example; create .env locally from the variable list below. Never commit real credentials.
+For a new installation, copy `.env.example` to `.env` and supply credentials locally.
 
 ### Configure and run
 
-The backend validates OPENAI_API_KEY, RAG_ACCESS_PASSWORD and JWT_SECRET_KEY at startup.
+The backend requires `JWT_SECRET_KEY` at startup. Provider availability is checked on generation. The default fallback and independent evaluation judges use `OPENAI_API_KEY`.
 
 ~~~bash
 # Terminal 1, from the repository root
@@ -229,8 +229,8 @@ VITE_API_BASE_URL=http://localhost:8000/api
 
 | Variable | Required | Purpose/default |
 |---|---:|---|
-| OPENAI_API_KEY | Yes | Default LLM and authorization path. |
-| RAG_ACCESS_PASSWORD | Yes | Protected RAG authorization. |
+| OPENAI_API_KEY | For OpenAI fallback and evaluation | OpenAI generation fallback and the independent evaluation judges. |
+| RAG_ACCESS_PASSWORD | For legacy gated operations | Protected project-level RAG authorization where explicitly required. |
 | JWT_SECRET_KEY | Yes | Signs browser access tokens. |
 | FRONTEND_URL | No | Primary allowed frontend origin; backend default is http://localhost:8501. |
 | DATABASE_URL | No | SQLAlchemy URL; defaults to SQLite under storage/app.db. |
@@ -244,12 +244,18 @@ VITE_API_BASE_URL=http://localhost:8000/api
 
 | Variable | Purpose/default |
 |---|---|
-| LLM_PRIMARY_PROVIDER | openai or evon; defaults to openai. |
-| LLM_FALLBACK_PROVIDER | openai or evon; defaults to openai. |
-| OPENAI_MODEL | Defaults to gpt-4o-mini. |
-| EVON_API_KEY, EVON_BASE_URL, EVON_MODEL | Required when Evon is selected; the endpoint is not inferred. |
-| LLM_REQUEST_TIMEOUT_SECONDS | Defaults to 60. |
-| LLM_MAX_RETRIES | Defaults to 1, validated to 0–3. |
+| LLM_PRIMARY_PROVIDER | Defaults to `evon`. |
+| LLM_FALLBACK_PROVIDER / LLM_FALLBACK_ENABLED | Defaults to `openai` and `true`. |
+| OPENAI_MODEL | Defaults to `gpt-4o-mini`. |
+| EVON_MODEL / EVON_BASE_URL | Defaults to `evon-v3.5` and `https://api.vachana.ai/v1`. |
+| EVON_API_KEY | Use an LLM-scoped key. The official endpoint can also use `GNANI_API_KEY` if it has LLM scope. A custom URL requires `EVON_API_KEY`. |
+| LLM_REQUEST_TIMEOUT_SECONDS | Default upstream timeout of 30 seconds per attempt. |
+| LLM_PRIMARY_TIMEOUT_SECONDS / LLM_FALLBACK_TIMEOUT_SECONDS | Optional upstream timeout overrides. |
+| LLM_FIRST_TOKEN_TIMEOUT_SECONDS | Defaults to 15 seconds for streaming generation. |
+| LLM_MAX_RETRIES | Defaults to 1 per provider, with jittered backoff. Allowed range 0–3. |
+| LLM_CIRCUIT_BREAKER_ENABLED | Defaults to `true`. After three consecutive primary failures that affect availability, one recovery probe is allowed after 30 seconds. Circuit state is process-local. |
+
+The [Gnani Chat Completions API](https://docs.gnani.ai/api/LLM/chat-completions) accepts bearer authentication and supports buffered replies, SSE, JSON objects, and JSON Schema. The [language reference](https://docs.gnani.ai/api/LLM/indian-languages) lists ten IntelliGround text languages. Urdu remains in IntelliGround’s text registry, with the same provider validation and recovery rules. Check [Gnani’s plan limits](https://docs.gnani.ai/api/LLM/limits) before sizing a production deployment.
 
 ### Voice variables
 
@@ -435,7 +441,7 @@ Current limitations:
 
 - LangSmith is a metadata-only foundation and is not automatically attached to every normal RAG request.
 - Cross-encoder reranking is optional, disabled by default and model-download dependent.
-- Evon requires official credentials and an explicit compatible base URL; the repository does not infer one.
+- Evon requires an LLM-scoped key. See [implementation progress](IMPLEMENTATION_PROGRESS.md) for account verification and remaining limitations.
 - Gnani voice mappings are provider-dependent; Urdu voice is intentionally unsupported in the current allow-list.
 - Live provider, browser microphone and end-to-end multi-viewport validation are not represented by unit-test results.
 - Compose does not include the frontend.

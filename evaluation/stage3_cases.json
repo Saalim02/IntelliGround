@@ -1,0 +1,13 @@
+[
+  {"language":"en","kind":"answer","question":"ಕಾರ್ಯಾಗಾರ ಯಾವಾಗ ಪ್ರಾರಂಭವಾಗುತ್ತದೆ?","expected":"09:17"},
+  {"language":"kn","kind":"answer","question":"When does the workshop start?","expected":"09:17"},
+  {"language":"hi","kind":"answer","question":"कार्यशाळा कधी सुरू होते?","expected":"09:17"},
+  {"language":"ta","kind":"answer","question":"When does the workshop start?","expected":"09:17"},
+  {"language":"te","kind":"answer","question":"When does the workshop start?","expected":"09:17"},
+  {"language":"ml","kind":"questions","question":"Generate answerable questions","expected":"source citations"},
+  {"language":"mr","kind":"topics","question":"Explain the workshop topics","expected":"source citations"},
+  {"language":"gu","kind":"summary","question":"Summarize the workshop","expected":"source citations"},
+  {"language":"bn","kind":"followup","question":"What should I bring?","expected":"photo identification"},
+  {"language":"pa","kind":"suggested","question":"പരിശീലന ശിൽപശാല എപ്പോൾ ആരംഭിക്കുന്നു?","expected":"09:17"},
+  {"language":"ur","kind":"unanswerable","question":"What is the registration fee?","expected":"Answer not found in uploaded PDF."}
+]

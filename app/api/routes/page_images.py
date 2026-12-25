@@ -1,4 +1,7 @@
 from pathlib import Path
+import re
+from fastapi import Response
+from app.services.pdf_image_service import indexed_preview
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
@@ -23,7 +26,7 @@ def get_page_image(
 
     # Reject path separators and traversal attempts.
     if (
-        not doc_id
+        doc_id in {"", ".", ".."}
         or not page_filename
         or Path(doc_id).name != doc_id
         or Path(page_filename).name != page_filename
@@ -59,6 +62,15 @@ def get_page_image(
             status_code=403,
             detail="Access to this page image is not allowed.",
         )
+
+    match = re.fullmatch(r"page_([1-9][0-9]{0,8})\.png",page_filename)
+    if match:
+        try:
+            image = indexed_preview(current_user.id,doc_id,int(match[1]))
+        except (ValueError, KeyError, OSError, RuntimeError, IndexError):
+            raise HTTPException(404, "Page image unavailable.") from None
+        if image is not None:
+            return Response(image,media_type="image/png",headers={"Cache-Control":"private, no-store"})
 
     if not image_path.is_file():
         raise HTTPException(

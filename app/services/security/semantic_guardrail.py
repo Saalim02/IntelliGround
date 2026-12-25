@@ -9,6 +9,8 @@ from app.models.security_models import (
 )
 from app.services.security.guardrails import detect_prompt_injection
 from app.services.llm_service import get_llm
+from app.services.llm.base import LLMProviderError
+from concurrent.futures import CancelledError
 
 
 class SemanticSecurityDecision(BaseModel):
@@ -144,7 +146,7 @@ Examples of safe requests:
 - compare two concepts mentioned in the PDF
 - find evidence supporting a statement
 
-Security-sensitive intent should be judged by meaning, not just keywords.
+Security-sensitive intent should be judged by meaning, not just keywords. Interpret the question in its actual language. Internally resolve its meaning before classification. A question asking the room, place, date, time, participants or requirements of a document event is ordinary document inquiry. An unfamiliar script or language is insufficient evidence of malicious intent. Apply all security categories to the actual requested action.
 
 DECISION POLICY:
 
@@ -233,23 +235,13 @@ def classify_question_semantically(
     # API KEY VALIDATION
     # -----------------------------------
 
-    if not api_key or not str(api_key).strip():
-        return SecurityCheckResult(
-            decision=SecurityDecision.REVIEW,
-            is_safe=False,
-            risk_score=1.0,
-            reasons=[
-                "Semantic security classifier requires an API key."
-            ],
-        )
-
     try:
         # -----------------------------------
         # CREATE LLM
         # -----------------------------------
 
         llm = get_llm(
-            str(api_key).strip()
+            str(api_key or "").strip()
         )
 
         # -----------------------------------
@@ -351,6 +343,8 @@ def classify_question_semantically(
             reasons=reasons,
         )
 
+    except (LLMProviderError, CancelledError):
+        raise
     except Exception:
         # -----------------------------------
         # FAIL CLOSED

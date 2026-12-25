@@ -1,3 +1,4 @@
+from app.services.voice_dialogue import VoicePlan
 from types import SimpleNamespace
 
 import pytest
@@ -84,6 +85,57 @@ def _dependencies(captured):
         "evaluate_rag_response": evaluate,
         "save_evaluation": lambda *args, **kwargs: None,
     }
+
+
+@pytest.mark.parametrize("endpoint", ["/api/ask", "/api/voice"])
+def test_generation_fallback_reuses_grounded_prompt_and_persists_accepted_evaluation(monkeypatch, endpoint):
+    from langchain_core.messages import AIMessage
+    from app.services import answer_service
+    from app.services.llm.fallback import FallbackChatModel
+
+    captured = {}
+    deps = _dependencies(captured)
+    deps["generate_grounded_answer"] = answer_service.generate_grounded_answer
+    calls = []
+
+    class Provider:
+        def __init__(self, name):
+            self.name = name
+        def invoke(self, messages, **kwargs):
+            calls.append((self.name, messages))
+            if self.name == "evon":
+                return AIMessage(content="ದಾಖಲೆಯಲ್ಲಿ ಇಲ್ಲದ ಉತ್ತರ")
+            return AIMessage(content="ದಾಖಲೆಯ ಆಧಾರದ ಉತ್ತರ")
+
+    gateway = FallbackChatModel(
+        primary=Provider("evon"), fallback=Provider("openai"),
+        primary_name="evon", fallback_name="openai", primary_model="evon-v3.5",
+        fallback_model="gpt-4o-mini",
+    )
+    monkeypatch.setattr(answer_service, "get_llm", lambda _: gateway)
+    evaluated = []
+    original_evaluation = deps["evaluate_rag_response"]
+
+    def evaluate(**kwargs):
+        evaluated.append(kwargs["answer"])
+        result = original_evaluation(**kwargs)
+        result.grounding = 1.0 if len(evaluated) > 1 else 0.1
+        return result
+
+    deps["evaluate_rag_response"] = evaluate
+    saved = []
+    deps["save_evaluation"] = lambda evaluation, **_: saved.append(evaluation.grounding)
+    result = run_document_query(
+        QueryRequest(question="What does this PDF say?", response_language="kn"),
+        SimpleNamespace(id=7), dependencies=deps, endpoint=endpoint,
+    )
+    assert result["answer"] == "ದಾಖಲೆಯ ಆಧಾರದ ಉತ್ತರ"
+    assert result["evidence"][0]["page_number"] == 2
+    assert len(captured["hybrid"]) == 1
+    assert [name for name, _ in calls] == ["evon", "openai"]
+    assert calls[0][1] == calls[1][1]
+    assert len(evaluated) == 2
+    assert saved == [1.0]
 
 
 def test_greeting_bypasses_all_retrieval():
@@ -424,10 +476,7 @@ def test_clear_multilingual_document_question_overrides_semantic_clarification(q
         "active_doc_id": "doc-multilingual", "active_filename": "source.pdf",
         "evidence_language": document_language,
     }
-    dependencies["classify_intent_semantically"] = lambda **_kwargs: IntentClassification(
-        IntentType.DOCUMENT_CLARIFICATION, 0.91, (), False, "NONE", False,
-        response_action="REQUEST_CLARIFICATION", response_language="hi",
-    )
+    dependencies["voice_planner"] = lambda *_args: VoicePlan(act="clarify")
 
     result = run_document_query(
         QueryRequest(
@@ -450,10 +499,7 @@ def test_valid_document_suggestion_is_not_clarified_by_semantic_router():
     dependencies["get_active_document"] = lambda _user_id: {
         "active_doc_id": "kn-doc", "active_filename": "source.pdf", "evidence_language": "kn",
     }
-    dependencies["classify_intent_semantically"] = lambda **_kwargs: IntentClassification(
-        IntentType.AMBIGUOUS_QUERY, 0.88, (), False, "NONE", False,
-        response_action="REQUEST_CLARIFICATION", response_language="hi",
-    )
+    dependencies["voice_planner"] = lambda *_args: VoicePlan(act="clarify")
     result = run_document_query(
         QueryRequest(
             question="Covid ಸಂಕಷ್ಟದ ಸಮಯದಲ್ಲಿ ವೈದ್ಯರ ಪಾತ್ರವೇನು?", response_language="hi",

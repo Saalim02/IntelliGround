@@ -7,7 +7,7 @@ import re
 @dataclass(frozen=True)
 class EmotionDetection:
     emotion: str = "neutral"
-    confidence: float = 0.0
+    confidence: float | None = None
     response_tone: str = "neutral"
     source: str = "lexical"
 
@@ -34,7 +34,7 @@ def detect_emotion(text: str) -> EmotionDetection:
     if len(matches) != 1:
         return EmotionDetection()
     emotion = matches[0]
-    return EmotionDetection(emotion, 0.78, _TONES[emotion])
+    return EmotionDetection(emotion, response_tone=_TONES[emotion])
 
 
 def is_emotional_conversation(text: str) -> bool:

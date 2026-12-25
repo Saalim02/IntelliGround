@@ -53,6 +53,12 @@ def load_summary_source(
         / f"{doc_id}.txt"
     )
 
+    if user_id is not None:
+        from app.services.user_storage_service import get_user_storage_dir
+        indexed = get_user_storage_dir(user_id) / "vectorstores" / doc_id / "summary.txt"
+        if indexed.is_file():
+            file_path = indexed
+
     if not file_path.exists():
         return None
 

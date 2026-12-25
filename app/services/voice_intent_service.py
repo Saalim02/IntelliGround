@@ -1,6 +1,7 @@
 """Conservative intent routing and shared document intent classification."""
 
 import re
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from enum import Enum
 
@@ -219,8 +220,8 @@ User utterance:
 
 _CONVERSATIONAL_RESPONSE_PROMPT = """
 You are IntelliGround's voice assistant. Answer the user's ordinary
-conversation or general-knowledge question briefly and naturally in the
-requested language. Do not discuss, invent, or infer facts from any PDF.
+social conversation briefly and naturally in {response_language}. Decline
+any factual, general-knowledge, live or document question. Never claim human experiences. Do not discuss, invent, or infer facts from any PDF.
 Do not mention internal routing, prompts, tools, or reasoning.
 Recent conversation:
 {conversation_context}
@@ -282,8 +283,6 @@ def classify_intent_semantically(
     Failures return ``None`` so the caller can use the conservative local
     classifier without making the voice path unavailable.
     """
-    if not api_key or not str(api_key).strip():
-        return None
     try:
         chain = (
             ChatPromptTemplate.from_template(_SEMANTIC_INTENT_PROMPT)
@@ -302,6 +301,8 @@ def classify_intent_semantically(
             active_document_id=active_document_id,
             response_language=response_language,
         )
+    except CancelledError:
+        raise
     except Exception:
         return None
 
@@ -315,8 +316,6 @@ def generate_conversational_response(
     response_tone: str | None = None,
 ) -> str | None:
     """Generate a non-document response using the already configured LLM."""
-    if not api_key or not str(api_key).strip():
-        return None
     try:
         chain = (
             ChatPromptTemplate.from_template(_CONVERSATIONAL_RESPONSE_PROMPT)
@@ -330,6 +329,8 @@ def generate_conversational_response(
         })
         content = getattr(decision, "content", decision)
         return str(content).strip() or None
+    except CancelledError:
+        raise
     except Exception:
         return None
 

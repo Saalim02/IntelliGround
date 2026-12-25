@@ -14,7 +14,7 @@ def test_emotion_detection_is_per_utterance(text, emotion, tone):
     result = detect_emotion(text)
     assert result.emotion == emotion
     assert result.response_tone == tone
-    assert result.confidence > 0
+    assert result.confidence is None  # lexical cues have no calibrated score
 
 
 def test_uncertain_emotion_defaults_to_neutral():

@@ -1,5 +1,20 @@
 import asyncio
 import hashlib
+import json
+import fcntl
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from fastapi.responses import JSONResponse
+from app.services.performance_service import performance_context
+from app.services.user_storage_service import get_user_storage_dir
+from app.services.vector_store_service import (
+    document_vectorstore_matches_identity,
+    vectorstore_read_lock,
+    load_vectorstore,
+)
+from app.services.pdf_service import pdf_lock
+from app.services.upload_progress_service import cancel_job
 import logging
 import uuid
 from pathlib import Path
@@ -13,12 +28,16 @@ from fastapi import (
     Depends,
 )
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.services.validation_service import validate_pdf_file
 
 from app.models.auth_models import User
-from app.core.database import get_db
-from app.services.conversation_service import get_owned_conversation, validate_document_reupload
+from app.core.database import get_db, SessionLocal
+from app.services.conversation_service import (
+    get_owned_conversation,
+    validate_document_reupload,
+)
 from app.services.security.auth_dependencies import get_current_user
 
 from app.services.document_cleanup_service import (
@@ -45,17 +64,10 @@ from app.services.document_registry_service import (
     clear_active_document,
 )
 
-from app.services.pdf_image_service import (
-    generate_page_images,
-)
-
-from app.services.summary_storage_service import (
-    save_summary_source,
-)
-
 from app.services.vector_store_service import (
     convert_chunks_to_documents,
     begin_vectorstore_transaction,
+    validate_staged_indexes,
 )
 from app.services.upload_progress_service import (
     complete_job,
@@ -72,6 +84,124 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+# A single ingestion worker keeps PyMuPDF and E5 memory predictable.
+# At most two additional validated files can wait in this process.
+_workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pdf-ingestion")
+_capacity = threading.BoundedSemaphore(3)
+
+
+def _file_hash(path):
+    with open(path, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _reuse(uid, job_id, filename, digest, language):
+    active = get_active_document(uid) or {}
+    if (
+        active.get("sha256"),
+        active.get("active_filename"),
+        active.get("input_language"),
+    ) != (digest, filename, language):
+        return None
+    doc = active["active_doc_id"]
+    directory = get_user_storage_dir(uid) / "vectorstores" / doc
+    with vectorstore_read_lock(uid, doc):
+        try:
+            info = json.loads((directory / "source.json").read_text())
+            path = get_user_storage_dir(uid) / "uploads" / info["file"]
+            if (
+                info["version"] != 1
+                or info["sha256"] != digest
+                or path.resolve().parent
+                != (get_user_storage_dir(uid) / "uploads").resolve()
+                or info["result"].get("active_doc_id") != doc
+                or str(path) != active.get("source_path")
+                or _file_hash(path) != digest
+                or not (directory / "summary.txt").is_file()
+                or not document_vectorstore_matches_identity(uid, doc, filename)
+                or load_vectorstore(uid, doc) is None
+            ):
+                return None
+            return UploadPDFResponse(
+                **{
+                    **info["result"],
+                    "job_id": job_id,
+                    "response_language": active.get("response_language", "en"),
+                }
+            )
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            return None
+
+
+def _progress(uid, job_id, *args, **kwargs):
+    if update_job(uid, job_id, *args, **kwargs)["status"] == "cancelled":
+        raise HTTPException(409, "Upload cancelled.")
+
+
+def _worker(
+    lease,
+    uid,
+    job_id,
+    path,
+    filename,
+    size,
+    digest,
+    language,
+    conversation_id,
+    confirmed,
+):
+    try:
+        with (
+            performance_context(user_id=uid, job_id=job_id),
+            measure("ingestion.worker"),
+        ):
+            with SessionLocal() as db:
+                restore = None
+                if conversation_id:
+                    try:
+                        owner = db.get(User, uid)
+                        if not owner or not owner.is_active:
+                            raise HTTPException(403, "Upload session unavailable.")
+                        restore = get_owned_conversation(db, owner, conversation_id)
+                        verified, _ = validate_document_reupload(
+                            restore,
+                            filename=filename,
+                            sha256=digest,
+                            confirmed_replacement=confirmed,
+                        )
+                        if not verified:
+                            raise HTTPException(
+                                409, "Document changed. Reopen its conversation."
+                            )
+                    except Exception:
+                        Path(path).unlink(missing_ok=True)
+                        raise
+                result = _process(
+                    uid, job_id, path, filename, size, digest, language, restore, db
+                )
+            if result.status == "success":
+                complete_job(
+                    uid,
+                    job_id,
+                    document_id=result.active_doc_id,
+                    result=result.model_dump(exclude={"preview_chunk"}),
+                )
+            return result
+    except Exception as exc:
+        detail = "PDF processing could not be completed."
+        if (
+            isinstance(exc, HTTPException)
+            and exc.status_code == 400
+            and isinstance(exc.detail, str)
+        ):
+            detail = exc.detail
+        fail_job(uid, job_id, detail)
+        raise
+    finally:
+        lease.close()
+        _capacity.release()
+
+
 @router.post(
     "/upload-pdf",
     response_model=UploadPDFResponse,
@@ -84,24 +214,34 @@ async def upload_pdf(
     confirm_replacement: bool = Form(default=False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    deferred: bool = Form(False),
 ):
-    saved_path = None
-    original_filename = None
-    doc_id = None
-    vectorstore_transaction = None
-    debug_transaction = None
-    previous_registry = None
-    registry_saved = False
-    restore_conversation = None
+    uid = current_user.id
     try:
         job_id = normalize_job_id(job_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if get_job(current_user.id, job_id) is not None:
-        raise HTTPException(status_code=409, detail="Upload job already exists.")
-    start_job(current_user.id, job_id, file.filename)
-
+    lease = (get_user_storage_dir(uid) / ".ingestion.lock").open("a+")
     try:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lease.close()
+        raise HTTPException(409, "An upload is already processing for this account.")
+    if not _capacity.acquire(blocking=False):
+        lease.close()
+        raise HTTPException(
+            503,
+            "PDF processing is busy. Please retry shortly.",
+            headers={"Retry-After": "3"},
+        )
+    saved_path = None
+    started = False
+    restore_conversation = None
+    try:
+        if get_job(uid, job_id) is not None:
+            raise HTTPException(status_code=409, detail="Upload job already exists.")
+        start_job(uid, job_id, file.filename)
+        started = True
         # -----------------------------------
         # VALIDATE OCR LANGUAGE
         # -----------------------------------
@@ -116,25 +256,27 @@ async def upload_pdf(
             )
 
         if conversation_id:
-            restore_conversation = get_owned_conversation(db, current_user, conversation_id)
+            restore_conversation = get_owned_conversation(
+                db, current_user, conversation_id
+            )
 
         # -----------------------------------
         # VALIDATE PDF
         # -----------------------------------
-        with measure("ingestion.validation", job_id=job_id, document_id=doc_id, user_id=current_user.id):
+        with measure("ingestion.validation", job_id=job_id, user_id=uid):
             await validate_pdf_file(file)
-        update_job(current_user.id, job_id, 10, "PDF received and validated")
+        update_job(uid, job_id, 10, "PDF received and validated")
 
         # -----------------------------------
         # SAVE PDF
         # -----------------------------------
-        with measure("ingestion.upload_save", job_id=job_id, document_id=doc_id, user_id=current_user.id):
+        with measure("ingestion.upload_save", job_id=job_id, user_id=uid):
             (
                 original_filename,
                 saved_path,
                 file_size_mb,
-            ) = await save_uploaded_file(file, user_id=current_user.id)
-        document_sha256 = hashlib.sha256(Path(saved_path).read_bytes()).hexdigest()
+            ) = await save_uploaded_file(file, user_id=uid)
+        document_sha256 = await run_in_threadpool(_file_hash, saved_path)
         if restore_conversation:
             verified, reason = validate_document_reupload(
                 restore_conversation,
@@ -143,78 +285,156 @@ async def upload_pdf(
                 confirmed_replacement=confirm_replacement,
             )
             if not verified:
-                raise HTTPException(status_code=409, detail={
-                    "code": "DOCUMENT_IDENTITY_UNVERIFIED",
-                    "message": reason,
-                    "requires_confirmation": True,
-                })
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "DOCUMENT_IDENTITY_UNVERIFIED",
+                        "message": reason,
+                        "requires_confirmation": True,
+                    },
+                )
 
+        _progress(uid, job_id, 10, "Queued for extraction")
+        future = _workers.submit(
+            copy_context().run,
+            _worker,
+            lease,
+            uid,
+            job_id,
+            saved_path,
+            original_filename,
+            file_size_mb,
+            document_sha256,
+            language,
+            conversation_id,
+            confirm_replacement,
+        )
+    except BaseException:
+        lease.close()
+        _capacity.release()
+        if saved_path:
+            Path(saved_path).unlink(missing_ok=True)
+        if started:
+            fail_job(uid, job_id, "PDF upload failed.")
+        raise
+    if deferred is True:
+        return JSONResponse({"status": "processing", "job_id": job_id}, status_code=202)
+    return await asyncio.shield(asyncio.wrap_future(future))
+
+
+def _process(
+    uid,
+    job_id,
+    saved_path,
+    original_filename,
+    file_size_mb,
+    document_sha256,
+    language,
+    restore_conversation,
+    db,
+):
+    doc_id = vectorstore_transaction = debug_transaction = previous_registry = None
+    registry_saved = False
+    try:
+        _progress(uid, job_id, 10, "Extracting PDF")
+        if not restore_conversation:
+            reused = _reuse(uid, job_id, original_filename, document_sha256, language)
+            if reused:
+                _progress(
+                    uid,
+                    job_id,
+                    80,
+                    "Verified existing indexes",
+                    document_id=reused.active_doc_id,
+                )
+                Path(saved_path).unlink()
+                return reused
         # -----------------------------------
         # EXTRACT PDF TEXT
         # -----------------------------------
         try:
-            with measure("ingestion.extraction", job_id=job_id, document_id=doc_id, user_id=current_user.id):
-                extraction_progress = lambda completed, total: update_job(
-                    current_user.id,
-                    job_id,
-                    10 + round(10 * completed / max(total, 1)),
-                    f"Extracting PDF pages ({completed}/{total})",
-                )
-                try:
-                    pdf_data = await asyncio.to_thread(
-                        extract_text_from_pdf,
-                        saved_path,
-                        language_hint=language,
-                        progress_callback=extraction_progress,
-                    )
-                except TypeError as exc:
-                    # Preserve compatibility with narrow test/integration
-                    # seams that still expose the older two-argument helper.
-                    if "progress_callback" not in str(exc):
-                        raise
-                    pdf_data = await asyncio.to_thread(
-                        extract_text_from_pdf, saved_path, language_hint=language,
-                    )
+            with measure(
+                "ingestion.extraction", job_id=job_id, document_id=doc_id, user_id=uid
+            ):
+
+                def extraction_progress(completed, total):
+                    if completed == total or completed % max(1, total // 50) == 0:
+                        _progress(
+                            uid,
+                            job_id,
+                            10 + round(10 * completed / max(total, 1)),
+                            f"Extracting PDF pages ({completed}/{total})",
+                        )
+
+                def ocr_progress(page, total):
+                    _progress(uid, job_id, 10, f"OCR processing (page {page}/{total})")
+
+                with pdf_lock:
+                    try:
+                        pdf_data = extract_text_from_pdf(
+                            saved_path,
+                            language_hint=language,
+                            progress_callback=extraction_progress,
+                            ocr_callback=ocr_progress,
+                        )
+                    except TypeError as exc:
+                        if "unexpected keyword argument" not in str(exc):
+                            raise
+                        pdf_data = extract_text_from_pdf(
+                            saved_path, language_hint=language
+                        )
 
         except ValueError as exc:
             raise HTTPException(
                 status_code=400,
-                detail=str(exc),
+                detail="Invalid or unreadable PDF. Check file, page size and OCR language.",
             ) from exc
 
         pages_data = pdf_data["pages"]
         total_pages = pdf_data["total_pages"]
-        update_job(current_user.id, job_id, 20, "Text extraction completed")
+        _progress(uid, job_id, 20, "Text extraction completed")
 
-        extracted_text = "\n".join(
-            page["text"]
-            for page in pages_data
-        )
-        with measure("ingestion.language_detection", job_id=job_id, document_id=doc_id, user_id=current_user.id):
-            detected_evidence_language = detect_text_language(extracted_text)["language"]
-        update_job(current_user.id, job_id, 30, "Document language detected")
+        extracted_text = "\n".join(page["text"] for page in pages_data)
+        with measure(
+            "ingestion.language_detection",
+            job_id=job_id,
+            document_id=doc_id,
+            user_id=uid,
+        ):
+            detected_evidence_language = detect_text_language(extracted_text)[
+                "language"
+            ]
+        _progress(uid, job_id, 30, "Document language detected")
         if detected_evidence_language == "und":
             detected_evidence_language = {
-                "hin": "hi", "kan": "kn", "tam": "ta", "tel": "te",
-                "mal": "ml", "mar": "mr", "guj": "gu", "ben": "bn",
-                "pan": "pa", "urd": "ur", "eng": "en", "auto": "en",
+                "hin": "hi",
+                "kan": "kn",
+                "tam": "ta",
+                "tel": "te",
+                "mal": "ml",
+                "mar": "mr",
+                "guj": "gu",
+                "ben": "bn",
+                "pan": "pa",
+                "urd": "ur",
+                "eng": "en",
+                "auto": "en",
             }.get(language, "en")
 
         # -----------------------------------
         # LOW TEXT / EXTRACTION QUALITY CHECK
         # -----------------------------------
-        if (
-            not extracted_text.strip()
-            or len(extracted_text.strip()) < 50
-        ):
+        if not extracted_text.strip() or len(extracted_text.strip()) < 50:
             cleanup_failed_upload(
-                user_id=current_user.id,
+                user_id=uid,
                 saved_path=saved_path,
-                filename=original_filename,
+                filename=None,
             )
 
             saved_path = None
-            fail_job(current_user.id, job_id, "Insufficient readable text was extracted from the PDF.")
+            fail_job(
+                uid, job_id, "Insufficient readable text was extracted from the PDF."
+            )
 
             return UploadPDFResponse(
                 status="error",
@@ -240,62 +460,48 @@ async def upload_pdf(
         # -----------------------------------
         # DOCUMENT ID
         # -----------------------------------
-        doc_id = restore_conversation.document_id if restore_conversation else str(uuid.uuid4())
-        update_job(current_user.id, job_id, 30, "PDF text ready", document_id=doc_id)
-
-        # -----------------------------------
-        # GENERATE PAGE IMAGES
-        # -----------------------------------
-        with measure("ingestion.page_images", job_id=job_id, document_id=doc_id, user_id=current_user.id):
-            await asyncio.to_thread(
-                generate_page_images, saved_path, doc_id, user_id=current_user.id,
-                progress_callback=lambda completed, total: update_job(
-                    current_user.id, job_id, 30 + round(10 * completed / total),
-                    f"Processing page images ({completed}/{total})", document_id=doc_id,
-                ),
-            )
-
-        # -----------------------------------
-        # SAVE SUMMARY SOURCE
-        # -----------------------------------
-        with measure("ingestion.summary_source_persistence", job_id=job_id, document_id=doc_id, user_id=current_user.id):
-            await asyncio.to_thread(
-                save_summary_source, doc_id, extracted_text, user_id=current_user.id,
-            )
-        update_job(current_user.id, job_id, 40, "Document text persisted", document_id=doc_id)
+        doc_id = (
+            restore_conversation.document_id
+            if restore_conversation
+            else str(uuid.uuid4())
+        )
+        _progress(uid, job_id, 30, "PDF text ready", document_id=doc_id)
 
         # -----------------------------------
         # BUILD CHUNK METADATA
         # -----------------------------------
-        with measure("ingestion.chunking_metadata", job_id=job_id, document_id=doc_id, user_id=current_user.id):
-            metadata, chunk_configs = await asyncio.to_thread(
-                build_chunk_metadata, pages_data, original_filename, doc_id,
+        with measure(
+            "ingestion.chunking_metadata",
+            job_id=job_id,
+            document_id=doc_id,
+            user_id=uid,
+        ):
+            metadata, chunk_configs = build_chunk_metadata(
+                pages_data,
+                original_filename,
+                doc_id,
             )
-        update_job(current_user.id, job_id, 50, "Chunks created", document_id=doc_id)
+        _progress(uid, job_id, 50, "Chunks created", document_id=doc_id)
 
         # -----------------------------------
         # CONVERT TO LANGCHAIN DOCUMENTS
         # -----------------------------------
-        documents = await asyncio.to_thread(
-            convert_chunks_to_documents,
+        documents = convert_chunks_to_documents(
             metadata,
             original_filename,
         )
-        update_job(current_user.id, job_id, 55, "Retrieval documents prepared", document_id=doc_id)
+        _progress(uid, job_id, 55, "Indexing PDF", document_id=doc_id)
 
         if not documents:
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    "No usable text chunks could be created "
-                    "from this PDF."
-                ),
+                detail=("No usable text chunks could be created from this PDF."),
             )
 
         # -----------------------------------
         # CREATE AND SAVE VECTOR STORE
         # -----------------------------------
-        previous_registry = get_active_document(current_user.id)
+        previous_registry = get_active_document(uid)
         # The detected PDF language is source metadata, not the response
         # preference. Preserve the existing selector choice across uploads.
         selected_response_language = (
@@ -303,38 +509,118 @@ async def upload_pdf(
             if previous_registry and previous_registry.get("response_language")
             else "en"
         )
-        with measure("ingestion.embedding_and_index_build", job_id=job_id, document_id=doc_id, user_id=current_user.id):
-            vectorstore_transaction = await asyncio.to_thread(
-                begin_vectorstore_transaction,
+        with measure(
+            "ingestion.embedding_and_index_build",
+            job_id=job_id,
+            document_id=doc_id,
+            user_id=uid,
+        ):
+            vectorstore_transaction = begin_vectorstore_transaction(
                 documents,
-                user_id=current_user.id,
+                user_id=uid,
                 document_id=doc_id,
-                progress_callback=lambda completed, total: update_job(
-                    current_user.id,
+                progress_callback=lambda completed, total: _progress(
+                    uid,
                     job_id,
                     55 + round(10 * completed / max(total, 1)),
-                    f"Embedding chunks ({completed}/{total})",
+                    f"Indexing · embedding chunks ({completed}/{total})",
                     document_id=doc_id,
                 ),
             )
-        update_job(current_user.id, job_id, 65, "Embeddings and indexes staged", document_id=doc_id)
+        # -----------------------------------
+        # DYNAMIC CHUNK STATISTICS
+        # -----------------------------------
+        avg_chunk_size = (
+            sum(config["chunk_size"] for config in chunk_configs) // len(chunk_configs)
+            if chunk_configs
+            else 0
+        )
+
+        avg_chunk_overlap = (
+            sum(config["chunk_overlap"] for config in chunk_configs)
+            // len(chunk_configs)
+            if chunk_configs
+            else 0
+        )
+
+        # -----------------------------------
+        # SUCCESS RESPONSE
+        # -----------------------------------
+        result = UploadPDFResponse(
+            status="success",
+            active_doc_id=doc_id,
+            filename=original_filename,
+            saved_filename=saved_path.replace(
+                "\\",
+                "/",
+            ).split("/")[-1],
+            file_size_mb=file_size_mb,
+            total_pages=total_pages,
+            extracted_characters=len(extracted_text),
+            num_chunks=len(metadata),
+            selected_chunk_size=avg_chunk_size,
+            selected_chunk_overlap=avg_chunk_overlap,
+            preview_chunk=(metadata[0]["text"] if metadata else None),
+            input_language=language,
+            evidence_language=detected_evidence_language,
+            response_language=selected_response_language,
+            message=(
+                "PDF uploaded, extracted, chunked, "
+                "embedded, and stored successfully. "
+                "Page previews are available on demand."
+            ),
+            job_id=job_id,
+        )
+
+        validate_staged_indexes(vectorstore_transaction, len(documents))
+        staged = vectorstore_transaction.staged_dir
+        (staged / "summary.txt").write_text(extracted_text, encoding="utf-8")
+        (staged / "source.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "file": Path(saved_path).name,
+                    "sha256": document_sha256,
+                    "result": result.model_dump(exclude={"preview_chunk"}),
+                }
+            ),
+            encoding="utf-8",
+        )
+        _progress(uid, job_id, 65, "Embeddings and indexes staged", document_id=doc_id)
         vectorstore_transaction.__enter__()
         vectorstore_transaction.install()
-        update_job(current_user.id, job_id, 80, "Dense and BM25 indexes installed", document_id=doc_id)
+        _progress(
+            uid, job_id, 80, "Dense and BM25 indexes installed", document_id=doc_id
+        )
 
         # -----------------------------------
         # EXPORT DEBUG FILES
         # -----------------------------------
-        with measure("ingestion.debug_metadata_export", job_id=job_id, document_id=doc_id, user_id=current_user.id):
-            debug_transaction = await asyncio.to_thread(
-                export_debug_files, original_filename, pages_data, metadata,
-                user_id=current_user.id, document_id=doc_id, commit=False,
+        with measure(
+            "ingestion.debug_metadata_export",
+            job_id=job_id,
+            document_id=doc_id,
+            user_id=uid,
+        ):
+            debug_transaction = export_debug_files(
+                original_filename,
+                pages_data,
+                metadata,
+                user_id=uid,
+                document_id=doc_id,
+                commit=False,
             )
 
         # Install both filesystem replacements before changing the registry.
         # Their backups remain available until every state change succeeds.
         debug_transaction.install()
-        update_job(current_user.id, job_id, 90, "Indexes validated and metadata persisted", document_id=doc_id)
+        _progress(
+            uid,
+            job_id,
+            90,
+            "Indexes validated and metadata persisted",
+            document_id=doc_id,
+        )
 
         # -----------------------------------
         # ACTIVE DOCUMENT REGISTRY
@@ -342,7 +628,7 @@ async def upload_pdf(
         save_active_document(
             doc_id,
             original_filename,
-            user_id=current_user.id,
+            user_id=uid,
             input_language=language,
             evidence_language=detected_evidence_language,
             response_language=selected_response_language,
@@ -372,129 +658,51 @@ async def upload_pdf(
         vectorstore_transaction.__exit__(None, None, None)
         vectorstore_transaction = None
         debug_transaction = None
-        complete_job(current_user.id, job_id, document_id=doc_id)
 
-        # -----------------------------------
-        # DYNAMIC CHUNK STATISTICS
-        # -----------------------------------
-        avg_chunk_size = (
-            sum(
-                config["chunk_size"]
-                for config in chunk_configs
-            ) // len(chunk_configs)
-            if chunk_configs
-            else 0
-        )
-
-        avg_chunk_overlap = (
-            sum(
-                config["chunk_overlap"]
-                for config in chunk_configs
-            ) // len(chunk_configs)
-            if chunk_configs
-            else 0
-        )
-
-        # -----------------------------------
-        # SUCCESS RESPONSE
-        # -----------------------------------
-        return UploadPDFResponse(
-            status="success",
-            active_doc_id=doc_id,
-            filename=original_filename,
-            saved_filename=saved_path.replace(
-                "\\",
-                "/",
-            ).split("/")[-1],
-            file_size_mb=file_size_mb,
-            total_pages=total_pages,
-            extracted_characters=len(extracted_text),
-            num_chunks=len(metadata),
-            selected_chunk_size=avg_chunk_size,
-            selected_chunk_overlap=avg_chunk_overlap,
-            preview_chunk=(
-                metadata[0]["text"]
-                if metadata
-                else None
-            ),
-            input_language=language,
-            evidence_language=detected_evidence_language,
-            response_language=selected_response_language,
-            message=(
-                "PDF uploaded, extracted, chunked, "
-                "embedded, and stored successfully. "
-                "Document metadata and page images "
-                "were also generated."
-            ),
-            job_id=job_id,
-        )
-
-    except HTTPException:
-        fail_job(current_user.id, job_id, "PDF processing could not be completed.")
-        if debug_transaction:
-            debug_transaction.rollback(force=True)
-        if vectorstore_transaction:
-            vectorstore_transaction.__exit__(HTTPException, None, None)
-        if registry_saved:
-            if previous_registry:
-                save_active_document(
-                    previous_registry["active_doc_id"],
-                    previous_registry["active_filename"],
-                    user_id=current_user.id,
-                    input_language=previous_registry.get("input_language"),
-                    evidence_language=previous_registry.get("evidence_language"),
-                    response_language=previous_registry.get("response_language"),
-                    total_pages=previous_registry.get("total_pages"),
-                    source_path=previous_registry.get("source_path"),
-                    sha256=previous_registry.get("sha256"),
-                )
-            else:
-                clear_active_document(current_user.id)
-        cleanup_failed_upload(
-            user_id=current_user.id,
-            doc_id=doc_id,
-            saved_path=saved_path,
-            filename=None,
-        )
-        raise
-
+        return result
     except Exception as exc:
-        fail_job(current_user.id, job_id, "PDF processing could not be completed.")
-        logger.exception(
-            "Unexpected error while processing PDF upload."
-        )
-
         if debug_transaction:
             debug_transaction.rollback(force=True)
         if vectorstore_transaction:
-            vectorstore_transaction.__exit__(Exception, exc, None)
+            vectorstore_transaction.__exit__(type(exc), exc, None)
         if registry_saved:
             if previous_registry:
                 save_active_document(
                     previous_registry["active_doc_id"],
                     previous_registry["active_filename"],
-                    user_id=current_user.id,
-                    input_language=previous_registry.get("input_language"),
-                    evidence_language=previous_registry.get("evidence_language"),
-                    response_language=previous_registry.get("response_language"),
-                    total_pages=previous_registry.get("total_pages"),
-                    source_path=previous_registry.get("source_path"),
-                    sha256=previous_registry.get("sha256"),
+                    uid,
+                    **{
+                        key: previous_registry.get(key)
+                        for key in (
+                            "input_language",
+                            "evidence_language",
+                            "response_language",
+                            "total_pages",
+                            "source_path",
+                            "sha256",
+                        )
+                    },
                 )
             else:
-                clear_active_document(current_user.id)
-
-        cleanup_failed_upload(
-            user_id=current_user.id,
-            doc_id=doc_id,
-            saved_path=saved_path,
-            filename=None,
+                clear_active_document(uid)
+        cleanup_failed_upload(user_id=uid, saved_path=saved_path)
+        if isinstance(exc, HTTPException):
+            raise
+        logger.error(
+            "PDF processing failed job_id=%s category=%s", job_id, type(exc).__name__
         )
+        raise HTTPException(500, "Failed to process the uploaded PDF.") from None
 
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to process the uploaded PDF.",
-        ) from exc
+
+@router.post("/upload-pdf/{job_id}/cancel")
+def cancel_upload(job_id: str, current_user: User = Depends(get_current_user)):
+    try:
+        job = cancel_job(current_user.id, normalize_job_id(job_id))
+    except ValueError:
+        job = None
+    if not job:
+        raise HTTPException(404, "Unknown upload job.")
+    return job
 
 
 @router.get("/upload-pdf/{job_id}/progress")
@@ -505,10 +713,28 @@ def upload_progress(job_id: str, current_user: User = Depends(get_current_user))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     progress = get_job(current_user.id, normalized)
     if progress is None:
-        raise HTTPException(status_code=404, detail={
-            "code": "UPLOAD_JOB_UNKNOWN",
-            "message": "Upload job is not available yet or has expired.",
-            "job_id": normalized,
-            "retryable": True,
-        })
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "UPLOAD_JOB_UNKNOWN",
+                "message": "Upload job is not available yet or has expired.",
+                "job_id": normalized,
+                "retryable": True,
+            },
+        )
+    # A worker holds the per-owner lease from admission through the final
+    # job write. An unlocked lease after a restart means the job was orphaned.
+    if progress.get("status") == "processing" and "completed_at" in progress:
+        with (get_user_storage_dir(current_user.id) / ".ingestion.lock").open(
+            "a+"
+        ) as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return progress
+            return fail_job(
+                current_user.id,
+                normalized,
+                "Processing was interrupted. Check the current document or retry.",
+            )
     return progress

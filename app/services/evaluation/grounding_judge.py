@@ -8,6 +8,9 @@ from app.services.evaluation.judge_service import get_judge_llm
 
 GROUNDING_JUDGE_PROMPT = """
 You are an evaluation model for an evidence-based RAG system.
+Compare meaning across languages and scripts. Accept faithful translations
+and transliterations. Check entities, units, quantities, scope and negation
+against the original sources. Reject unsupported inferences even if words match.
 
 Your task is to determine whether the supplied answer is supported
 by the supplied retrieved evidence.
@@ -17,6 +20,7 @@ Evaluate ONLY the answer against the supplied evidence.
 Rules:
 - Do not use outside knowledge.
 - Every factual claim in the answer must be supported by the evidence.
+- Grounding scores the factual claims actually made, including their relationships. A supported statement does not become unsupported because the evidence lacks unrelated details. Completeness is evaluated separately. If the evidence identifies a room, an answer identifying that room as the location is fully grounded even if an address or city is unavailable.
 - If the answer contains multiple claims, evaluate the overall support.
 - A fully supported answer should receive a high score.
 - An answer containing unsupported or contradictory claims should receive

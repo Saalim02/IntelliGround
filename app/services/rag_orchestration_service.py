@@ -1,45 +1,58 @@
 """Shared document-question orchestration for text and voice interfaces."""
 
+from collections import OrderedDict
+from threading import Lock
+from hashlib import sha256
 import inspect
 import logging
-import os
+import time
 import re
+from functools import wraps
+from concurrent.futures import CancelledError
 from uuid import uuid4
 
 from app.models.auth_models import User
 from app.models.evaluation_models import EvaluationDecision
 from app.models.query_models import QueryRequest
 from app.services.answer_service import generate_grounded_answer
-from app.services.document_registry_service import get_active_document
+from app.services.document_registry_service import document_artifacts_available, get_active_document
 from app.services.evaluation.evaluation_service import evaluate_rag_response
 from app.services.evaluation.evaluation_storage_service import save_evaluation
 from app.services.language_detection_service import detect_text_language
 from app.services.language_registry import (
+    failure_message,
+    output_instruction,
     is_language_supported_text,
     localized_text_message,
     validate_language,
 )
 from app.services.page_retrieval_service import retrieve_pages
-from app.services.retrieval_service import retrieve_relevant_chunks
+from app.services.retrieval_service import retrieve_relevant_chunks, suggestion_evidence, FINAL_EVIDENCE_COUNT
 from app.services.security.audit_logger import log_security_event
 from app.services.security.guardrails import validate_question
-from app.services.security.rag_authorization import resolve_authorized_api_key
+from app.services.security.rag_authorization import (
+    resolve_authorized_api_key,
+    resolve_configured_provider_api_key,
+)
 from app.services.security.semantic_guardrail import classify_question_semantically
 from app.services.voice_intent_service import (
     classify_intent,
-    classify_intent_semantically,
     classify_voice_intent,
-    generate_conversational_response,
     IntentClassification,
     IntentType,
 )
-from app.services.emotion_detection_service import detect_emotion, is_emotional_conversation
-from app.services.emotion_state_service import choose_emotion, normalize_response_emotion
+from app.services.voice_dialogue import plan_turn, semantic_plan, retrieval_started
+from app.services.voice_phrases import phrase
+from app.services.emotion_state_service import choose_emotion
 from app.services.conversation_resolution_service import resolve_follow_up
 from app.services.voice_response_templates import localized_voice_message
 from app.services.performance_service import measure, performance_context
 from app.services.observability.langsmith_service import observed
 from app.services.llm_service import get_llm
+from app.services.llm.base import LLMProviderError
+from app.services.llm.fallback import FallbackChatModel
+from app.services.evaluation.confidence import evaluation_config
+from app.services.security.document_guardrails import inspect_retrieved_chunks
 from app.services.language_registry import LANGUAGE_NAMES
 
 logger = logging.getLogger(__name__)
@@ -52,7 +65,7 @@ def classify_question(confidence: str) -> str:
 def _retrieval_diagnostics(retrieval_output: dict) -> dict:
     chunks = retrieval_output.get("retrieved_chunks") or []
     diagnostics = {
-        "document_id": retrieval_output.get("document_id") or next((chunk.get("doc_id") for chunk in chunks if chunk.get("doc_id")), None),
+        **({"document_id": retrieval_output["document_id"]} if retrieval_output.get("document_id") else {}),
         "retrieved_chunk_count": len(chunks),
         "retrieved_chunk_languages": sorted({chunk.get("language") for chunk in chunks if chunk.get("language")}),
         "retrieved_pages": sorted({chunk.get("page_number") for chunk in chunks if chunk.get("page_number") is not None}),
@@ -76,6 +89,7 @@ def _unanswerable_response(
     retrieval_output: dict,
     question: str,
     *,
+    failure_code: str = "insufficient_evidence",
     confidence: str | None = None,
     response_language: str = "en",
     message: str | None = None,
@@ -90,6 +104,8 @@ def _unanswerable_response(
     )
     return {
         "status": "error",
+        "failure_code": failure_code,
+        "response_language": response_language,
         "active_document": retrieval_output["active_document"],
         "question": question,
         "question_type": "UNANSWERABLE",
@@ -151,28 +167,56 @@ def _response_question_type(intent_name: str) -> str:
     }.get(intent_name, intent_name)
 
 
-def _needs_semantic_intent(intent) -> bool:
-    """Use the LLM only for ambiguous or low-confidence local routes."""
-    return intent.intent.value in {"DOCUMENT_QUERY", "AMBIGUOUS_QUERY"} or intent.confidence < 0.80
+_translations = OrderedDict()
+_translation_lock = Lock()
+
+
+def _retrieval_copy(question, source_language, api_key, user_id, document):
+    """Reuse successful search translations only for the same version and owner."""
+    version = document.get("sha256")
+    if not version:
+        return _translate_query_for_retrieval(question, source_language, api_key)
+    key = (user_id, document["active_doc_id"], version, source_language,
+           sha256(question.encode()).digest())
+    with _translation_lock:
+        if key in _translations:
+            _translations.move_to_end(key)
+            return _translations[key]
+    translated = _translate_query_for_retrieval(question, source_language, api_key)
+    if translated:
+        with _translation_lock:
+            _translations[key] = translated
+            if len(_translations) > 128:
+                _translations.popitem(last=False)
+    return translated
 
 
 def _translate_query_for_retrieval(question: str, source_language: str, api_key: str) -> str | None:
     """Translate only a retrieval copy; the user's original question is retained."""
     if not source_language or source_language not in LANGUAGE_NAMES or not question.strip():
         return None
-    prompt = (
+    prompt = output_instruction(source_language) + " " + (
         "Translate the following user question into {language} for document retrieval. "
         "Return only the translated question, with no explanation. Preserve names, numbers, "
         "page references, and quoted terms. Do not answer it.\n\nQuestion:\n{question}"
     ).format(language=LANGUAGE_NAMES[source_language], question=question.strip())
     try:
-        response = get_llm(api_key).invoke(prompt)
+        llm = get_llm(api_key)
+        if isinstance(llm, FallbackChatModel):
+            def validate_translation(response):
+                if not is_language_supported_text(response.content, source_language):
+                    raise LLMProviderError("Wrong retrieval translation language.", category="wrong_language", retryable=True)
+            llm = llm.bind(output_validator=validate_translation, generation_task="retrieval_translation", generation_language=source_language)
+        response = llm.invoke(prompt)
         content = getattr(response, "content", "")
         if isinstance(content, list):
             content = "".join(block.get("text", "") for block in content if isinstance(block, dict))
         translated = re.sub(r"^```(?:text)?\s*|\s*```$", "", str(content).strip(), flags=re.IGNORECASE).strip()
         return translated if translated and translated.lower() != question.strip().lower() else None
-    except Exception:
+    except CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("retrieval translation_failed language=%s category=%s", source_language, getattr(exc,"category",type(exc).__name__))
         # Retrieval must remain available when the optional fallback provider fails.
         return None
 
@@ -351,7 +395,23 @@ def _direct_page_retrieval_output(page_output: dict) -> dict:
     }
 
 
+def _document_identity(active):
+    return tuple((active or {}).get(key) for key in ("active_doc_id", "active_filename", "sha256"))
+
+
+def _annotate_generation_failure(function):
+    @wraps(function)
+    def run(request, *args, **kwargs):
+        try:
+            return function(request, *args, **kwargs)
+        except LLMProviderError as exc:
+            exc.response_language = request.response_language
+            raise
+    return run
+
+
 @observed("qa.request")
+@_annotate_generation_failure
 def run_document_query(
     request: QueryRequest,
     current_user: User,
@@ -370,10 +430,12 @@ def run_document_query(
         "classify_question_semantically",
         classify_question_semantically,
     )
-    resolve_api_key = dependencies.get(
-        "resolve_authorized_api_key",
-        resolve_authorized_api_key,
+    default_resolver = (
+        resolve_configured_provider_api_key
+        if endpoint in {"/api/ask", "/api/voice"}
+        else resolve_authorized_api_key
     )
+    resolve_api_key = dependencies.get("resolve_authorized_api_key", default_resolver)
     retrieve = dependencies.get("retrieve_relevant_chunks", retrieve_relevant_chunks)
     retrieve_pages_for_user = dependencies.get("retrieve_pages", retrieve_pages)
     classify = dependencies.get("classify_intent", classify_intent)
@@ -400,7 +462,8 @@ def run_document_query(
     # Input language is detected independently for diagnostics and downstream
     # routing. It never overrides the explicitly selected response language.
     with measure("qa.language_detection"):
-        request.query_language = detect_text_language(request.question)["language"]
+        if endpoint != "/api/voice" or not request.query_language:
+            request.query_language = detect_text_language(request.question)["language"]
 
     security_result = validate(request.question)
     if not security_result.is_safe:
@@ -429,108 +492,32 @@ def run_document_query(
         classify_kwargs["response_language"] = request.response_language
     with measure("qa.intent_classification"):
         intent = classify(request.question, **classify_kwargs)
-    emotion = detect_emotion(request.question) if endpoint == "/api/voice" else None
-    if emotion is not None:
-        request.detected_emotion = emotion.emotion
-        request.emotion_confidence = emotion.confidence
-        request.response_tone = emotion.response_tone
-        if is_emotional_conversation(request.question):
-            intent = IntentClassification(
-                intent=IntentType.GENERAL_CONVERSATION,
-                confidence=emotion.confidence,
-                requires_retrieval=False,
-                retrieval_strategy="NONE",
-                requires_evaluation=False,
-                response_action="RESPOND_CONVERSATIONALLY",
-                response_language=request.response_language,
-            )
-    if normalize_response_emotion(request.selected_emotion) != "AUTO":
-        request.response_tone = choose_emotion(selected_emotion=request.selected_emotion).delivery
-    semantic_intent_enabled = bool(request.use_semantic_intent and endpoint == "/api/voice")
-
-    # Classify before checking document availability. Voice conversation and
-    # application help do not need an API key, semantic RAG guardrail, or PDF.
+    voice_plan = None
     if endpoint == "/api/voice":
         active_document = get_active(current_user.id)
-        if not active_document:
-            if semantic_intent_enabled and intent.requires_retrieval and _needs_semantic_intent(intent):
-                with measure("qa.semantic_intent_classification"):
-                    semantic = classify_intent_semantically(
-                        request.question,
-                        api_key=os.getenv("OPENAI_API_KEY", ""),
-                        conversation_context=request.conversation_context,
-                        response_language=request.response_language,
-                    )
-                if semantic is not None:
-                    if intent.intent is IntentType.DOCUMENT_QUERY and semantic.intent in {IntentType.DOCUMENT_CLARIFICATION, IntentType.AMBIGUOUS_QUERY}:
-                        logger.info(
-                            "semantic clarification overridden: reason=active_document_factual_fallback local_intent=%s semantic_intent=%s question_language=%s document_id=%s",
-                            intent.intent.value, semantic.intent.value, request.query_language,
-                            (active_document or {}).get("active_doc_id"),
-                        )
-                    else:
-                        intent = semantic
-            conversational_answer = None
-            if intent.intent.value in {"CASUAL_CONVERSATION", "GENERAL_CONVERSATION", "GENERAL_INFORMATION"}:
-                conversational_answer = generate_conversational_response(
-                    request.question,
-                    api_key=os.getenv("OPENAI_API_KEY", ""),
-                    conversation_context=request.conversation_context,
-                    response_language=request.response_language,
-                    response_tone=request.response_tone,
+        if request.use_semantic_intent:
+            started = time.perf_counter()
+            with measure("qa.voice_plan"):
+                voice_plan, intent, response = plan_turn(
+                    request, intent, active_document, dependencies.get("voice_planner", semantic_plan)
                 )
-            return _no_document_voice_response(request, intent, conversational_answer=conversational_answer)
-        if not intent.requires_retrieval:
-            # A loaded PDF does not grant the voice agent general-knowledge
-            # capability. Keep limited conversation controls available, but
-            # route explicit external/general-information requests through
-            # the localized document-only refusal.
-            if intent.intent.value in {"GENERAL_INFORMATION", "GENERAL_KNOWLEDGE", "CURRENT_INFORMATION", "UNRELATED_CONVERSATION", "OUT_OF_SCOPE"}:
-                refusal = IntentClassification(
-                    intent=IntentType.OUT_OF_SCOPE,
-                    confidence=intent.confidence,
-                    requires_retrieval=False,
-                    retrieval_strategy="NONE",
-                    requires_evaluation=False,
-                    response_action="RESPOND_OUT_OF_SCOPE",
-                    response_language=request.response_language,
-                )
-                return _intent_response(request, refusal, endpoint=endpoint)
-            conversational_answer = None
-            if intent.intent.value in {"CASUAL_CONVERSATION", "GENERAL_CONVERSATION", "GENERAL_INFORMATION"}:
-                conversational_answer = generate_conversational_response(
-                    request.question,
-                    api_key=os.getenv("OPENAI_API_KEY", ""),
-                    conversation_context=request.conversation_context,
-                    response_language=request.response_language,
-                    response_tone=request.response_tone,
-                )
-            return _intent_response(request, intent, endpoint=endpoint, conversational_answer=conversational_answer)
+            logger.info("voice_plan act=%s duration_ms=%.1f", voice_plan.act, (time.perf_counter()-started)*1000)
+            if response is not None:
+                return response
+            if active_document.get("source_path") and not document_artifacts_available(active_document, current_user.id)[0]:
+                raise HTTPException(status_code=503, detail=phrase(request.response_language, "unavailable"))
+        elif intent.intent in {IntentType.GENERAL_INFORMATION, IntentType.GENERAL_KNOWLEDGE, IntentType.CURRENT_INFORMATION, IntentType.UNRELATED_CONVERSATION, IntentType.OUT_OF_SCOPE}:
+            return _intent_response(request, IntentClassification(IntentType.OUT_OF_SCOPE, intent.confidence, requires_retrieval=False, requires_evaluation=False), endpoint=endpoint)
+        elif not active_document:
+            return _no_document_voice_response(request, intent)
+        elif not intent.requires_retrieval:
+            return _intent_response(request, intent, endpoint=endpoint)
 
     api_key = resolve_api_key(
         user=current_user,
         access_password=request.access_password,
         user_openai_api_key=request.user_openai_api_key,
     )
-
-    if semantic_intent_enabled and intent.requires_retrieval and _needs_semantic_intent(intent):
-        with measure("qa.semantic_intent_classification"):
-            semantic = classify_intent_semantically(
-                request.question,
-                api_key=api_key,
-                conversation_context=request.conversation_context,
-                active_document_id=(get_active(current_user.id) or {}).get("active_doc_id"),
-                response_language=request.response_language,
-            )
-        if semantic is not None:
-            if intent.intent is IntentType.DOCUMENT_QUERY and not semantic.requires_retrieval:
-                logger.info(
-                    "semantic non-retrieval downgrade overridden: reason=active_document_factual_fallback local_intent=%s semantic_intent=%s question_language=%s document_id=%s",
-                    intent.intent.value, semantic.intent.value, request.query_language,
-                    (get_active(current_user.id) or {}).get("active_doc_id"),
-                )
-            else:
-                intent = semantic
 
     semantic_security_result = semantic_classify(
         question=request.question,
@@ -554,26 +541,15 @@ def run_document_query(
             },
         )
 
-    # A semantic decision may identify a conversational utterance that the
-    # local fallback could not recognize. It bypasses RAG/evaluation only
-    # after the existing semantic security guardrail has allowed it.
-    if endpoint == "/api/voice" and not intent.requires_retrieval:
-        conversational_answer = None
-        if intent.intent.value in {"CASUAL_CONVERSATION", "GENERAL_CONVERSATION", "GENERAL_INFORMATION"} and semantic_intent_enabled:
-            conversational_answer = generate_conversational_response(
-                request.question,
-                api_key=api_key,
-                conversation_context=request.conversation_context,
-                response_language=request.response_language,
-                response_tone=request.response_tone,
-            )
-        return _intent_response(request, intent, endpoint=endpoint, conversational_answer=conversational_answer)
-
+    saved = request._saved_question
+    hints = suggestion_evidence(current_user.id, active_for_language, saved) if saved else []
+    if hints:
+        intent = IntentClassification(IntentType.DOCUMENT_QUERY, 1.0)
     if not intent.requires_retrieval:
         return _intent_response(request, intent, endpoint=endpoint)
 
     with measure("qa.query_preprocessing"):
-        query_text = request.question
+        query_text = ("Explain the following document topic: " + saved["canonical_question"]) if hints and saved.get("topic_id") else request.question
         retrieval_language = "original_document"
         resolved_pages: tuple[int, ...] = ()
         if intent.intent.value == "DOCUMENT_FOLLOWUP":
@@ -589,6 +565,18 @@ def run_document_query(
 
     active_doc = get_active(current_user.id)
     active_doc_id = active_doc["active_doc_id"] if active_doc else None
+    if endpoint != "/api/voice" and _document_identity(active_doc) != _document_identity(active_for_language):
+        raise HTTPException(status_code=409, detail="Active document changed.")
+    if request.document_id and active_doc_id != request.document_id:
+        raise HTTPException(status_code=409, detail="Active document changed.")
+    translation_failed = False
+    if voice_plan:
+        if active_doc_id != active_document.get("active_doc_id"):
+            raise HTTPException(status_code=409, detail="Active document changed.")
+        notify = retrieval_started.get()
+        if notify:
+            notify()
+        retrieval_start = time.perf_counter()
     timing_fields = {
         "request_id": request.turn_id or f"query-{uuid4().hex}",
         "user_id": current_user.id,
@@ -605,7 +593,21 @@ def run_document_query(
     else:
         with performance_context(**timing_fields):
             with measure("qa.retrieval_pipeline"):
-                retrieval_output = retrieve(query_text, user_id=current_user.id)
+                options = {}
+                if hints and "query_variants" in inspect.signature(retrieve).parameters:
+                    options["query_variants"] = [saved["canonical_question"]]
+                retrieval_output = retrieve(query_text, user_id=current_user.id, **options)
+                if hints:
+                    # Only index contents become candidates. Every answer still passes
+                    # the same evidence, safety and independent grounding checks.
+                    ids = {c["chunk_id"] for c in hints}
+                    others = [c for c in retrieval_output.get("retrieved_chunks", [])
+                              if c.get("chunk_id") not in ids]
+                    retrieval_output = dict(retrieval_output,
+                        retrieved_chunks=(hints + others)[:FINAL_EVIDENCE_COUNT],
+                        evidence=[], status="success", retrieval_strategy="verified_suggestion",
+                        retrieval_query_language=detect_text_language(saved["canonical_question"])["language"])
+                    retrieval_language = retrieval_output["retrieval_query_language"]
     # Multilingual E5 is the primary cross-lingual path. If it produces no
     # usable result for a different-script query, retry retrieval with a
     # controlled translation copy while preserving the original question for
@@ -613,7 +615,7 @@ def run_document_query(
     if not (intent.intent.value == "PAGE_QUERY" or resolved_pages):
         source_language = (active_doc or {}).get("evidence_language") or (active_doc or {}).get("input_language")
         query_language = request.query_language
-        suggestion = request.suggestion_provenance if isinstance(request.suggestion_provenance, dict) else None
+        suggestion = saved if hints else request.suggestion_provenance
         suggested_ids = {
             int(value) for value in (suggestion or {}).get("supporting_chunk_ids", [])
             if isinstance(value, int) or (isinstance(value, str) and value.isdigit())
@@ -639,14 +641,16 @@ def run_document_query(
             or retrieval_output.get("confidence") == "low"
             or provenance_miss
         )
-        # A validated suggested question already has source-chunk provenance.
-        # Always add a source-language retrieval copy for that case so a
-        # successful but incomplete English dense/BM25 result cannot hide the
-        # cited Malayalam/Kannada/etc. chunk. Ordinary questions retain the
-        # existing fallback-only behavior.
-        needs_translation_variant = primary_unusable or suggestion_matches_document
-        if needs_translation_variant and source_language and query_language and query_language != source_language and query_language != "mixed":
-            translated_query = _translate_query_for_retrieval(query_text, source_language, api_key)
+        needs_translation_variant = not hints and (
+            primary_unusable or suggestion_matches_document or (
+                retrieval_output.get("sparse_candidate_count") == 0 and
+                retrieval_output.get("dense_candidate_count", 0) > FINAL_EVIDENCE_COUNT
+            )
+        )
+        if needs_translation_variant and source_language in LANGUAGE_NAMES and query_language != source_language:
+            with measure("qa.query_translation"):
+                translated_query = _retrieval_copy(query_text, source_language, api_key, current_user.id, active_doc)
+            translation_failed = not translated_query
             if translated_query:
                 with performance_context(**timing_fields):
                     with measure("qa.cross_lingual_translation_retrieval"):
@@ -677,6 +681,13 @@ def run_document_query(
         [chunk.get("score") for chunk in retrieval_output.get("retrieved_chunks", [])],
     )
 
+    if _document_identity(get_active(current_user.id)) != _document_identity(active_doc):
+        raise HTTPException(status_code=409, detail="Active document changed.")
+    if voice_plan:
+        logger.info("voice_retrieval duration_ms=%.1f", (time.perf_counter()-retrieval_start)*1000)
+        if (retrieval_output.get("status") != "success" and not retrieval_output.get("invalid_pages")
+                and retrieval_output.get("message") != "Answer not found in uploaded PDF."):
+            raise HTTPException(status_code=503, detail=phrase(request.response_language, "unavailable"))
     if retrieval_output["status"] != "success":
         page_error_message = None
         if retrieval_output.get("invalid_pages") and retrieval_output.get("total_pages"):
@@ -691,11 +702,20 @@ def run_document_query(
                 response_language=request.response_language,
                 selected_emotion=request.selected_emotion,
                 detected_emotion=request.detected_emotion,
-                message=page_error_message,
+                message=page_error_message or (failure_message(request.response_language,"translation_failure") if translation_failed else phrase(request.response_language,"missing") if voice_plan else None),
+                failure_code="translation_failure" if translation_failed else "invalid_page" if page_error_message else "insufficient_evidence",
             )
-        if request.response_language != "en":
+        code = ("no_document" if not active_doc else "invalid_page" if page_error_message or intent.intent == IntentType.PAGE_QUERY else
+                "retrieval_failure" if retrieval_output.get("message") != "Answer not found in uploaded PDF."
+                else "translation_failure" if translation_failed else "insufficient_evidence")
+        retrieval_output.update(failure_code=code, response_language=request.response_language)
+        if page_error_message:
+            retrieval_output["message"] = page_error_message
+        elif code in {"retrieval_failure", "translation_failure"}:
+            retrieval_output["message"] = failure_message(request.response_language, code)
+        elif request.response_language != "en":
             retrieval_output["message"] = localized_voice_message(
-                request.response_language, "not_found"
+                request.response_language, "not_found" if active_doc else "document_required"
             )
         retrieval_output["question"] = request.question
         retrieval_output["question_type"] = intent.intent.value
@@ -705,15 +725,54 @@ def run_document_query(
         retrieval_output["evaluation"] = None
         return retrieval_output
 
-    if retrieval_output["confidence"] == "low":
+    if retrieval_output["confidence"] == "low" and not hints:
         return _unanswerable_response(
             retrieval_output, request.question,
+            failure_code="translation_failure" if translation_failed else "insufficient_evidence",
+            message=failure_message(request.response_language, "translation_failure") if translation_failed else phrase(request.response_language,"missing") if voice_plan else None,
             response_language=request.response_language,
             selected_emotion=request.selected_emotion,
             detected_emotion=request.detected_emotion,
         )
 
     retrieved_chunks = retrieval_output["retrieved_chunks"]
+    evidence = retrieval_output.get("evidence", [])
+    if not evidence:
+        seen_pages = set()
+        for chunk in retrieved_chunks:
+            page_number = chunk["page_number"]
+            if page_number in seen_pages:
+                continue
+            seen_pages.add(page_number)
+            evidence.append({
+                "chunk_id": chunk.get("chunk_id"), "page_number": page_number, "snippet": chunk["text"][:250],
+                "image_path": f"/api/page-images/{active_doc_id}/page_{page_number}.png",
+            })
+
+    evaluations = {}
+
+    def evaluate_candidate(candidate):
+        with measure("qa.grounding_and_citation_validation"):
+            return evaluate(
+                question=query_text, answer=candidate, retrieved_chunks=retrieved_chunks,
+                evidence=evidence, api_key=api_key, use_llm_judges=True,
+            )
+
+    def validate_grounding(candidate):
+        # Suspicious evidence always follows the existing human-review gate.
+        if inspect_retrieved_chunks(retrieved_chunks)["is_suspicious"]:
+            return
+        try:
+            evaluation = evaluate_candidate(candidate)
+        except Exception:
+            raise LLMProviderError("The answer evaluation service is unavailable.", category="evaluation_unavailable") from None
+        ground = evaluation.grounding
+        passed = ground >= evaluation_config()["critical_grounding_threshold"]
+        logger.info("qa candidate_grounding request_id=%s validation=%s", timing_fields["request_id"], passed)
+        if not passed:
+            raise LLMProviderError("Generated answer failed grounding validation.", category="invalid_grounding", retryable=True)
+        evaluations[candidate] = evaluation
+
     answer_kwargs = {
         "question": query_text,
         "retrieved_chunks": retrieved_chunks,
@@ -744,6 +803,8 @@ def run_document_query(
         "detected_emotion": request.detected_emotion,
         "emotion_confidence": request.emotion_confidence,
         "response_tone": request.response_tone,
+        "grounding_validator": validate_grounding,
+        **({"voice_act": voice_plan.act} if voice_plan else {}),
     }
     for name, value in optional_language_args.items():
         if accepts_kwargs or name in answer_parameters:
@@ -757,50 +818,28 @@ def run_document_query(
             request.question,
             confidence="low",
             response_language=request.response_language,
+            failure_code="translation_failure" if translation_failed else "out_of_document",
+            message=failure_message(request.response_language, "translation_failure") if translation_failed else
+                    phrase(request.response_language, "missing") if voice_plan else None,
             selected_emotion=request.selected_emotion,
             detected_emotion=request.detected_emotion,
         )
     if endpoint != "/api/voice" and not is_language_supported_text(
         final_answer, request.response_language
     ):
-        # Do not pass a grounded answer through merely to satisfy the response
-        # contract.  The caller receives the existing truthful no-evidence
-        # response in the selected language instead.
         return _unanswerable_response(
             retrieval_output,
             request.question,
+            failure_code="wrong_language",
+            message=failure_message(request.response_language,"wrong_language"),
             confidence="low",
             response_language=request.response_language,
             selected_emotion=request.selected_emotion,
             detected_emotion=request.detected_emotion,
         )
 
-    with measure("qa.citation_construction"):
-        evidence = retrieval_output.get("evidence", [])
-        if not evidence:
-            seen_pages = set()
-            for chunk in retrieved_chunks:
-                page_number = chunk["page_number"]
-                if page_number in seen_pages:
-                    continue
-                seen_pages.add(page_number)
-                evidence.append(
-                    {
-                        "page_number": page_number,
-                        "snippet": chunk["text"][:250],
-                        "image_path": (
-                            f"/api/page-images/{active_doc_id}/page_{page_number}.png"
-                        ),
-                    }
-                )
-
     with performance_context(**timing_fields):
-        with measure("qa.grounding_and_citation_validation"):
-            evaluation = evaluate(
-                question=query_text, answer=final_answer,
-                retrieved_chunks=retrieved_chunks, evidence=evidence,
-                api_key=api_key, use_llm_judges=True,
-            )
+        evaluation = evaluations.get(final_answer) or evaluate_candidate(final_answer)
     evaluation.user_id = current_user.id
     persist_evaluation(evaluation, user_id=current_user.id)
 
@@ -815,7 +854,7 @@ def run_document_query(
         response_question_type = (
             _response_question_type(intent.intent.value)
             if intent.intent.value != "DOCUMENT_QUERY"
-            else classify_question(retrieval_output["confidence"])
+            else "DOCUMENT" if hints else classify_question(retrieval_output["confidence"])
         )
         response_message = (
             "Answer generated, but additional human review is recommended."
@@ -828,7 +867,7 @@ def run_document_query(
         response_question_type = (
             _response_question_type(intent.intent.value)
             if intent.intent.value != "DOCUMENT_QUERY"
-            else classify_question(retrieval_output["confidence"])
+            else "DOCUMENT" if hints else classify_question(retrieval_output["confidence"])
         )
         response_message = (
             "Answer generated successfully."
@@ -845,6 +884,10 @@ def run_document_query(
             else localized_text_message(request.response_language, "unknown")
         )
 
+    if _document_identity(get_active(current_user.id)) != _document_identity(active_doc):
+        raise HTTPException(status_code=409, detail="Active document changed.")
+    if voice_plan and voice_plan.greeting and response_answer:
+        response_answer = phrase(request.response_language, "hello") + " " + response_answer
     emotion_state = choose_emotion(
         intent=response_question_type,
         evidence_count=len(evidence),
@@ -854,6 +897,8 @@ def run_document_query(
 
     return {
         "status": response_status,
+        **({"suggestion_status": "verified"} if hints else {}),
+        "failure_code": "grounding_review" if response_status == "human_review_required" else None,
         "active_document": retrieval_output["active_document"],
         "document_id": active_doc_id,
         "question": request.question,
@@ -873,7 +918,8 @@ def run_document_query(
         "emotion_state": emotion_state.as_dict(),
         "detected_emotion": request.detected_emotion,
         "response_emotion": emotion_state.emotion,
-        "response_tone": emotion_state.delivery,
+        "response_tone": request.response_tone if voice_plan else emotion_state.delivery,
+        "voice_act": voice_plan.act if voice_plan else None,
         "retrieval_strategy": retrieval_output.get("retrieval_strategy", "direct_multilingual"),
         "retrieval_query_language": retrieval_output.get("retrieval_query_language", request.query_language),
         **_retrieval_diagnostics(retrieval_output),

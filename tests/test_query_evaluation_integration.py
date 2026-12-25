@@ -230,7 +230,7 @@ def test_ask_route_integrates_evaluation(monkeypatch):
 
     monkeypatch.setattr(
         query_route,
-        "resolve_authorized_api_key",
+        "resolve_configured_provider_api_key",
         lambda user, access_password, user_openai_api_key: "test-api-key",
     )
 
@@ -312,7 +312,7 @@ def test_ask_route_does_not_call_evaluation_when_retrieval_is_low(
 
     monkeypatch.setattr(
         query_route,
-        "resolve_authorized_api_key",
+        "resolve_configured_provider_api_key",
         lambda user, access_password, user_openai_api_key: "test-api-key",
     )
 
@@ -651,7 +651,7 @@ def test_ask_route_marks_review_recommended(monkeypatch):
 
     monkeypatch.setattr(
         query_route,
-        "resolve_authorized_api_key",
+        "resolve_configured_provider_api_key",
         lambda user, access_password, user_openai_api_key: "test-api-key",
     )
 
@@ -720,7 +720,7 @@ def test_ask_route_withholds_human_review_answer(monkeypatch):
 
     monkeypatch.setattr(
         query_route,
-        "resolve_authorized_api_key",
+        "resolve_configured_provider_api_key",
         lambda user, access_password, user_openai_api_key: "test-api-key",
     )
 

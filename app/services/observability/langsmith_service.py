@@ -303,9 +303,15 @@ def record_provider_metadata(metadata) -> None:
             "llm.provider",
             provider=metadata.provider,
             model=metadata.model,
+            request_id=metadata.request_id,
+            response_language=metadata.response_language,
             duration_ms=metadata.duration_ms,
             token_usage_available=metadata.token_usage_available,
         )
+        if getattr(metadata, "language_recovery_attempted", False):
+            handle.metadata["language_recovery_attempted"] = True
+            handle.metadata["language_corrected"] = metadata.language_corrected
+            handle.metadata["language_recovery_ms"] = metadata.language_recovery_ms
         if metadata.fallback_triggered:
             handle.metadata["fallback_triggered"] = True
             handle.metadata["fallback_reason"] = metadata.fallback_reason

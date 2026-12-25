@@ -30,5 +30,7 @@ def get_judge_llm(openai_api_key: str):
     return ChatOpenAI(
         model=EVALUATION_MODEL,
         temperature=0,
+        timeout=20,
+        max_retries=1,
         api_key=openai_api_key,
     )

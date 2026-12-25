@@ -10,7 +10,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 # Storage root
-STORAGE_DIR = BASE_DIR / "storage"
+STORAGE_DIR = Path(os.getenv("INTELLIGROUND_STORAGE_DIR", str(BASE_DIR / "storage"))).resolve()
 
 # Runtime storage folders
 UPLOAD_DIR = STORAGE_DIR / "uploads"
@@ -21,7 +21,7 @@ SUMMARY_DIR = STORAGE_DIR / "summaries"
 EVALUATION_DIR = STORAGE_DIR / "evaluations"
 
 # Logs folder
-LOG_DIR = BASE_DIR / "logs"
+LOG_DIR = Path(os.getenv("INTELLIGROUND_LOG_DIR", str(BASE_DIR / "logs"))).resolve()
 
 # Automatically create folders if missing
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -45,14 +45,6 @@ EVALUATION_MODEL = os.getenv(
 
 # Central generation provider configuration. OpenAI remains the production
 # default until Evon passes the benchmark acceptance gates.
-LLM_PRIMARY_PROVIDER = os.getenv("LLM_PRIMARY_PROVIDER", "openai").strip().lower()
-LLM_FALLBACK_PROVIDER = os.getenv("LLM_FALLBACK_PROVIDER", "openai").strip().lower()
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
-EVON_API_KEY = os.getenv("EVON_API_KEY", "").strip()
-EVON_BASE_URL = os.getenv("EVON_BASE_URL", "").strip()
-EVON_MODEL = os.getenv("EVON_MODEL", "gnani-evon-v3.3").strip()
-LLM_REQUEST_TIMEOUT_SECONDS = float(os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", "60"))
-LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "1"))
 
 # Gnani Vachana API configuration. These are optional until voice features are
 # configured; values are never returned to the frontend or written to logs.
@@ -116,9 +108,12 @@ LOCAL_DEV_EMAIL = "localdev@intelliground.local"
 # -----------------------------------
 # REQUIRED ENVIRONMENT VALIDATION
 # -----------------------------------
+# The project password is only needed by legacy project-gated RAG endpoints.
+# Document intelligence is authorized by the authenticated user, ownership
+# checks, and the centrally configured provider, so the backend can start and
+# serve summaries without RAG_ACCESS_PASSWORD. Those legacy endpoints still
+# fail closed in resolve_authorized_api_key when their password is absent.
 REQUIRED_ENV_VARS = (
-    "OPENAI_API_KEY",
-    "RAG_ACCESS_PASSWORD",
     "JWT_SECRET_KEY",
 )
 

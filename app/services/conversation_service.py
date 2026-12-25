@@ -190,7 +190,10 @@ def add_turn(
     return turn
 
 
-def recent_context(db: Session, conversation: Conversation, limit: int = 6) -> str:
+def recent_context(db: Session, conversation: Conversation, limit: int | None = None) -> str:
+    voice = conversation.mode == "voice"
+    if limit is None:
+        limit = 16 if voice else 6
     turns = (
         db.query(ConversationTurn)
         .filter(
@@ -204,9 +207,9 @@ def recent_context(db: Session, conversation: Conversation, limit: int = 6) -> s
     lines = []
     for turn in reversed(turns):
         if turn.transcript:
-            lines.append(f"User: {turn.transcript}")
+            lines.append("User: " + (" ".join(turn.transcript.splitlines()) if voice else turn.transcript))
         if turn.answer:
-            lines.append(f"Assistant: {turn.answer}")
+            lines.append("Assistant: " + (" ".join(turn.answer.splitlines()) if voice else turn.answer))
             try:
                 evidence = json.loads(turn.evidence_json or "[]")
             except (TypeError, ValueError):
@@ -233,7 +236,7 @@ def serialize_conversation(conversation: Conversation) -> dict:
         "response_language": conversation.response_language,
         "response_length": conversation.response_length or "medium",
         "speech_input_language": conversation.speech_input_language,
-        "speech_output_language": conversation.speech_output_language,
+        "speech_output_language": conversation.speech_output_language.removeprefix("fixed:") if conversation.speech_output_language else None,
         "state": conversation.state,
         "created_at": conversation.created_at.isoformat(),
         "updated_at": conversation.updated_at.isoformat(),

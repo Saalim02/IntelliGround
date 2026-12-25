@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import shutil
 import subprocess
 import uuid
@@ -44,17 +43,6 @@ class GnaniProviderError(RuntimeError):
 
 
 SUPPORTED_REST_AUDIO_EXTENSIONS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a"})
-
-
-def _sanitized_provider_body(body: str, limit: int = 500) -> str:
-    """Return a short provider error body with credential-like fields removed."""
-    sanitized = re.sub(
-        r"(?i)(api[-_ ]?key|authorization|token|secret|password)\s*[:=]\s*[^,;\s}]+",
-        r"\1=[REDACTED]",
-        body or "",
-    )
-    sanitized = " ".join(sanitized.split())
-    return sanitized[:limit]
 
 
 def _convert_webm_to_wav(audio: bytes, filename: str) -> tuple[bytes, str, str]:
@@ -161,12 +149,8 @@ def transcribe_audio(
 
     if response.status_code >= 400:
         logger.warning(
-            "Gnani Prisma STT rejected audio: status=%s content_type=%s filename=%s bytes=%d body=%s",
-            response.status_code,
-            normalized_content_type,
-            normalized_filename,
-            len(normalized_audio),
-            _sanitized_provider_body(response.text),
+            "Gnani Prisma STT rejected audio: status=%s filename=clip%s bytes=%d",
+            response.status_code, Path(normalized_filename).suffix.lower(), len(normalized_audio),
         )
 
     try:
@@ -174,7 +158,7 @@ def transcribe_audio(
     except ValueError:
         payload = {}
     if response.status_code >= 400:
-        message = payload.get("message") if isinstance(payload, dict) else None
+        message = "unsupported media type" if response.status_code == 415 else None
         raise GnaniProviderError(message or "Gnani Prisma rejected the audio request.")
     if not isinstance(payload, dict) or not payload.get("transcript"):
         raise GnaniProviderError("Gnani Prisma returned no transcript.")

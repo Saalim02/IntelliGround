@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from threading import Lock
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -15,6 +16,7 @@ class CrossEncoderReranker:
         self.enabled = (os.getenv("RERANKER_ENABLED", "false").lower() == "true") if enabled is None else enabled
         self.model_name = model_name or os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
         self.max_length = max_length or int(os.getenv("RERANKER_MAX_LENGTH", "512"))
+        self._init_lock = Lock()
         self.model = model
         self.status = "disabled" if not self.enabled else "not_loaded"
 
@@ -22,7 +24,9 @@ class CrossEncoderReranker:
         if self.model is not None:
             return self.model
         from sentence_transformers import CrossEncoder
-        self.model = CrossEncoder(self.model_name, max_length=self.max_length, device="cpu")
+        with self._init_lock:
+            if self.model is None:
+                self.model = CrossEncoder(self.model_name, max_length=self.max_length, device="cpu")
         return self.model
 
     def rerank(self, query: str, candidates: list[dict[str, Any]], limit: int | None = None) -> tuple[list[dict[str, Any]], str]:

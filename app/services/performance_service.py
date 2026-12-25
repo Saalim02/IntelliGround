@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import time
+from threading import Lock
 from contextvars import ContextVar
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from statistics import quantiles
 from app.services.observability.langsmith_service import safe_trace
 
+_samples_lock = Lock()
 logger = logging.getLogger(__name__)
 _samples: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=500))
 _timing_context: ContextVar[dict] = ContextVar("timing_context", default={})
@@ -28,9 +30,12 @@ def performance_context(**fields):
 
 
 def record_timing(stage: str, duration_ms: float, **fields) -> None:
-    values = _samples[stage]
-    values.append(round(duration_ms, 3))
-    ordered = sorted(values)
+    with _samples_lock:
+        values = _samples[stage]
+        values.append(round(duration_ms, 3))
+        if not logger.isEnabledFor(logging.INFO):
+            return
+        ordered = sorted(values)
     p50 = ordered[len(ordered) // 2]
     p95 = quantiles(ordered, n=20, method="inclusive")[18] if len(ordered) >= 2 else p50
     context = dict(_timing_context.get())

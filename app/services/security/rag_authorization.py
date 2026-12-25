@@ -107,3 +107,33 @@ def resolve_authorized_api_key(
         )
 
     return supplied_key
+
+
+def resolve_configured_provider_api_key(
+    *,
+    user: User,
+    access_password: str = "",
+    user_openai_api_key: str = "",
+) -> str:
+    """
+    Resolve the backend-configured provider credential for normal document features.
+
+    Document summaries, key points, and suggested questions are features of an
+    authenticated user's own document. They are not project-admin operations,
+    so they must not require ``RAG_ACCESS_PASSWORD`` or a browser-supplied API
+    key. The provider gateway still selects and authenticates the configured
+    primary/fallback provider from the backend environment.
+
+    The empty-string result is intentional for provider configurations whose
+    credential is read directly by the gateway (for example, an Evon key). A
+    missing provider credential is reported by the generation layer as a
+    classified provider-configuration failure rather than as an authorization
+    failure.
+    """
+    # Keep the same call signature as the legacy resolver because the shared
+    # QA orchestrator passes request credential fields to its resolver seam.
+    # They are deliberately ignored: ordinary document Q&A never authorizes
+    # from browser-supplied project passwords or user API keys.
+    del access_password, user_openai_api_key
+    require_authenticated_user(user)
+    return os.getenv("OPENAI_API_KEY", "").strip()

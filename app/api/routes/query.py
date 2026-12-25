@@ -27,6 +27,7 @@ from app.services.evaluation.evaluation_storage_service import (
     save_user_feedback,
 )
 from app.services.answer_service import generate_grounded_answer
+from app.services.question_provenance import resolve_saved_question
 from app.services.document_registry_service import document_artifacts_available, get_active_document
 from app.services.evaluation.evaluation_service import evaluate_rag_response
 from app.services.retrieval_service import retrieve_relevant_chunks
@@ -36,7 +37,10 @@ from app.services.security.audit_logger import log_security_event
 from app.services.security.auth_dependencies import get_current_user
 from app.services.security.auth_rate_limit import check_auth_rate_limit
 from app.services.security.rate_limiter import RateLimiter
-from app.services.security.rag_authorization import resolve_authorized_api_key
+from app.services.security.rag_authorization import (
+    resolve_authorized_api_key,
+    resolve_configured_provider_api_key,
+)
 from app.services.rag_orchestration_service import run_document_query
 from app.services.conversation_service import (
     add_turn_if_new,
@@ -73,7 +77,10 @@ def ask_question(
     db: Session = Depends(get_db),
 ):
     active_document = get_active_document(current_user.id)
+    if request.document_id and (active_document or {}).get("active_doc_id") != request.document_id:
+        raise HTTPException(status_code=409, detail="This document is no longer active.")
     conversation = None
+    request.conversation_context = None
     if request.conversation_id:
         conversation = get_owned_conversation(db, current_user, request.conversation_id)
         validate_conversation_document(conversation, active_document)
@@ -87,13 +94,15 @@ def ask_question(
                 "document_id": conversation.document_id,
                 "recoverable": True,
             })
-        conversation.response_language = request.response_language or conversation.response_language
-        conversation.response_length = request.response_length
-        db.add(conversation)
-        db.commit()
+        request.response_language = request.response_language or conversation.response_language
         # Client-supplied context is never trusted for persisted conversations.
         request.conversation_context = recent_context(db, conversation) or None
 
+    selected = request.suggestion_provenance is not None
+    request._saved_question = resolve_saved_question(
+        request.suggestion_provenance, request.question, conversation, active_document
+    )
+    request.suggestion_provenance = None
     result = run_document_query(
         request,
         current_user,
@@ -103,7 +112,11 @@ def ask_question(
             # tests while the implementation lives in the shared service.
             "validate_question": validate_question,
             "classify_question_semantically": classify_question_semantically,
-            "resolve_authorized_api_key": resolve_authorized_api_key,
+            # Text document Q&A is a normal authenticated-user feature.  It
+            # uses the centrally configured provider credential, just like
+            # document intelligence, while the legacy project-gated resolver
+            # remains available to evaluation and other explicitly gated paths.
+            "resolve_authorized_api_key": resolve_configured_provider_api_key,
             "retrieve_relevant_chunks": retrieve_relevant_chunks,
             "get_active_document": get_active_document,
             "generate_grounded_answer": generate_grounded_answer,
@@ -111,6 +124,10 @@ def ask_question(
             "save_evaluation": save_evaluation,
         },
     )
+    if selected:
+        result.setdefault("suggestion_status", "missing_or_stale")
+    if (get_active_document(current_user.id) or {}).get("active_doc_id") != (active_document or {}).get("active_doc_id"):
+        raise HTTPException(status_code=409, detail="Active document changed.")
     # Do not create a history row until the query has produced a usable
     # result. This keeps failed/aborted requests from leaving empty chats.
     if conversation is None and active_document and active_document.get("active_doc_id") and active_document.get("active_filename"):
@@ -126,6 +143,8 @@ def ask_question(
             speech_output_language=None,
         )
     if conversation is not None:
+        conversation.response_language = request.response_language or conversation.response_language
+        conversation.response_length = request.response_length
         turn_id = request.turn_id or None
         add_turn_if_new(
             db,
@@ -146,6 +165,7 @@ def ask_question(
                 evidence=[
                     {
                         **item,
+                        "_response_language": request.response_language,
                         "_retrieved_chunks": result.get("retrieved_chunks", []),
                     }
                     for item in result.get("evidence", [])

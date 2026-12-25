@@ -1,5 +1,6 @@
-from app.services.document_intelligence_service import generate_document_questions
+from app.services.document_intelligence_service import DocumentIntelligenceGenerationError, generate_document_questions
 from app.services.document_registry_service import get_active_document
+from app.services.llm.base import LLMProviderError
 
 
 def generate_suggested_questions(
@@ -43,6 +44,15 @@ def generate_suggested_questions(
             "suggested_questions": cleaned_questions,
             "message": grounded.get("message", "Suggested questions generated successfully."),
         }
+    except DocumentIntelligenceGenerationError as exc:
+        if exc.category in {"empty_document", "document_not_found"}:
+            return {
+                "status": "error", "active_document": active_filename,
+                "response_language": response_language, "suggested_questions": [], "message": str(exc),
+            }
+        unavailable = LLMProviderError("Language model service is unavailable.", category=exc.category)
+        unavailable.response_language = response_language or active_doc.get("response_language")
+        raise unavailable from None
     except Exception as exc:
 
         return {
